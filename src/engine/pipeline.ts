@@ -72,6 +72,7 @@ interface Context {
   matches: Match[]
   /** Which PO, as printed, each line counts towards. */
   group: Map<number, string>
+  stepStarted: number
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -347,7 +348,7 @@ async function suggestPOs(c: Context, db: Queryable, lines: InvoiceLine[]): Prom
   })
 }
 
-async function decision(c: Context): Promise<StepResult> {
+async function decision(c: Context): Promise<void> {
   const save = (extra: Finding[]) => c.deps.db.transaction(async (tx) => {
     let findings = [...c.findings, ...extra]
     if (c.matches.some((m) => m.poLine)) {
@@ -369,21 +370,22 @@ async function decision(c: Context): Promise<StepResult> {
     }
     if (d.parts.length > 1) for (const p of d.parts) await audit(tx, c.invoiceId, `PO_${p.status}`, `${p.po || 'No PO number'}: ${p.headline}`)
     await audit(tx, c.invoiceId, d.decision, d.headline)
-    await tx.query(`UPDATE runs SET decision = $2 WHERE run_id = $1`, [c.runId, d])
-    return d
+    // The run is finished in the same save as the decision. Closing the page can stop both or neither, never leave an approval half done.
+    await tx.query(`UPDATE run_steps SET status = $3, summary = $4, milliseconds = $5 WHERE run_id = $1 AND step = $2`,
+      [c.runId, STEPS.length, d.decision === 'APPROVED' ? 'PASSED' : 'PROBLEM', d.headline, Math.round(performance.now() - c.stepStarted)])
+    await tx.query(`UPDATE runs SET decision = $2, status = 'COMPLETED', finished_at = now() WHERE run_id = $1`, [c.runId, d])
   })
-  let d: Decision
   try {
-    d = await save([])
+    await save([])
   } catch (e) {
     // The database itself refuses a second approved invoice with the same vendor and number.
     if ((e as { code?: string }).code !== '23505') throw e
-    d = await save([{ rule: 'D2', result: 'REJECT', headline: `Duplicate of ${c.reading?.invoiceNumber}`, detail: 'Another copy was approved while this one was being checked.', next: 'No action needed' }])
+    await save([{ rule: 'D2', result: 'REJECT', headline: `Duplicate of ${c.reading?.invoiceNumber}`, detail: 'Another copy was approved while this one was being checked.', next: 'No action needed' }])
   }
-  return { summary: d.headline, stop: d.decision !== 'APPROVED' }
 }
 
-const ACTIONS = [received, read, vendorAndDuplicates, posFound, linesMatched, numbersChecked, decision]
+/** Steps 1 to 6. Step 7, the decision, always runs last. */
+const ACTIONS = [received, read, vendorAndDuplicates, posFound, linesMatched, numbersChecked]
 
 // ---------------------------------------------------------------- running
 
@@ -456,7 +458,8 @@ export async function rejectHeld(db: PGlite, invoiceId: number): Promise<void> {
 async function failRun(db: PGlite, runId: number, reason: string): Promise<void> {
   const d: Decision = { decision: 'ON_HOLD', headline: 'The check did not finish', reasons: [reason], notes: [], next: 'Check this invoice again', parts: [] }
   await db.transaction(async (tx) => {
-    const { rows } = await tx.query<{ invoice_id: number }>(`UPDATE runs SET status = 'FAILED', decision = $2, finished_at = now() WHERE run_id = $1 RETURNING invoice_id`, [runId, d])
+    const { rows } = await tx.query<{ invoice_id: number }>(`UPDATE runs SET status = 'FAILED', decision = $2, finished_at = now() WHERE run_id = $1 AND status = 'RUNNING' RETURNING invoice_id`, [runId, d])
+    if (!rows.length) return // it had already finished, so its decision stands
     await tx.query(`UPDATE run_steps SET status = 'PROBLEM', summary = $2 WHERE run_id = $1 AND status = 'RUNNING'`, [runId, reason])
     await tx.query(`UPDATE invoices SET status = 'ON_HOLD', decision = $2, approved_amount = 0 WHERE invoice_id = $1`, [rows[0].invoice_id, d])
     await tx.query(`UPDATE invoice_line_po_matches SET status = 'ON_HOLD' WHERE invoice_line_id IN (SELECT invoice_line_id FROM invoice_line_items WHERE invoice_id = $1)`, [rows[0].invoice_id])
@@ -479,11 +482,11 @@ export async function execute(deps: Deps, runId: number): Promise<void> {
     const row = rows[0]
     const c: Context = {
       deps, runId, invoiceId: row.invoice_id, file: { bytes: row.file_data, type: row.file_type, hash: row.file_hash }, corrections: row.corrections,
-      saved: row.extracted_data, findings: [], reading: null, vendor: null, lines: [], refs: [], poLines: [], matches: [], group: new Map(),
+      saved: row.extracted_data, findings: [], reading: null, vendor: null, lines: [], refs: [], poLines: [], matches: [], group: new Map(), stepStarted: 0,
     }
     let stopped = false
-    for (let i = 0; i < ACTIONS.length; i++) {
-      const last = i === ACTIONS.length - 1
+    for (let i = 0; i < STEPS.length; i++) {
+      const last = i === STEPS.length - 1
       if (stopped && !last) {
         await db.query(`INSERT INTO run_steps (run_id, step, status, summary) VALUES ($1,$2,'NOT_RUN','Skipped because of the problem above')`, [runId, i + 1])
         deps.changed()
@@ -492,20 +495,26 @@ export async function execute(deps: Deps, runId: number): Promise<void> {
       await db.query(`INSERT INTO run_steps (run_id, step) VALUES ($1,$2)`, [runId, i + 1])
       deps.changed()
       deps.progress?.('')
+      if (last) {
+        if (deps.paceMs) await new Promise((done) => setTimeout(done, deps.paceMs))
+        c.stepStarted = performance.now()
+        await decision(c) // saves its own step
+        break
+      }
       const started = performance.now()
       const result = await ACTIONS[i](c)
       const ms = Math.round(performance.now() - started)
       if (deps.paceMs > ms) await new Promise((done) => setTimeout(done, deps.paceMs - ms))
       const findings = result.findings ?? []
       c.findings.push(...findings)
-      const problem = last ? result.stop : findings.some((f) => f.result !== 'NOTE')
+      const problem = findings.some((f) => f.result !== 'NOTE')
       const details = [...(result.checks ?? []).map((text) => ({ ok: true, text })), ...findings.map((f) => ({ ok: f.result === 'NOTE', rule: f.rule, text: f.detail }))]
       await db.query(`UPDATE run_steps SET status = $3, summary = $4, details = $5, milliseconds = $6 WHERE run_id = $1 AND step = $2`,
         [runId, i + 1, problem ? 'PROBLEM' : findings.length ? 'NOTE' : 'PASSED', result.summary, JSON.stringify(details), ms])
-      if (last) await db.query(`UPDATE runs SET status = 'COMPLETED', finished_at = now() WHERE run_id = $1`, [runId])
       stopped ||= !!result.stop
       deps.changed()
     }
+    deps.changed()
   } catch (e) {
     console.error(`Run ${runId} failed`, e)
     await failRun(db, runId, 'Something went wrong while checking this invoice.')

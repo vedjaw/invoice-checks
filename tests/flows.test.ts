@@ -73,6 +73,18 @@ test('a crash or a closed page ends on hold, never lost', async () => {
   expect(await w.rows(`SELECT count(*)::int AS n FROM invoices WHERE status = 'PROCESSING'`)).toEqual([{ n: 0 }])
 })
 
+test('closing the page right after a decision never undoes it', async () => {
+  const w = await typedWorld()
+  w.deps.paceMs = 40 // the page pauses between steps, so there is time to close it
+  const sending = w.send(reading({ lines: [laptops(1)] }))
+  const state = () => w.rows<{ invoice: string; run: string }>(`SELECT i.status AS invoice, r.status AS run FROM invoices i JOIN runs r USING (invoice_id)`)
+  while ((await state())[0]?.invoice !== 'APPROVED') await new Promise((done) => setTimeout(done, 1))
+  expect(await state()).toEqual([{ invoice: 'APPROVED', run: 'COMPLETED' }])
+  await failInterruptedRuns(w.db) // what opening the page again does
+  expect(await state()).toEqual([{ invoice: 'APPROVED', run: 'COMPLETED' }])
+  await sending
+})
+
 test('the database refuses a second approved copy', async () => {
   const w = await typedWorld()
   await w.send(reading({ lines: [laptops(1)] }))

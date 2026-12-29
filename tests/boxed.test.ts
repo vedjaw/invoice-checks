@@ -66,6 +66,9 @@ test('numbers centred beside two lines of text: the name is kept, the small rema
     [30, 74, 'Height Adjustable'], [30, 86, 'Desk 140 cm'], ...numbers(80, '2', '4', '14,500.00', '58,000.00'),
   ] as Parameters<typeof place>
   expect(names(...two)).toEqual([LAPTOP, 'Height Adjustable Desk 140 cm'])
+  // The highlight on the document covers the name as well as the numbers.
+  const [box] = parseInvoice(place(...HEAD, ...two)).boxes.filter((b) => b.label === 'Line 1')
+  expect([box.y, box.y + box.h].map((n) => Math.round(n * 800))).toEqual([29, 45])
 })
 
 test('text under a name that is level with its numbers never moves to the next item', () => {

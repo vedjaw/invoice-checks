@@ -213,7 +213,7 @@ const tidy = (text: string) => text.replace(/^[\s|.,:;-]+|[\s|,:;-]+$/g, '')
  * The description of the item on row `r`. When a cell has several lines and the numbers are centred beside them, the name is above the row with the numbers.
  * The widest gap between two items shows which text belongs to which. Smaller print under the name is a remark, not part of it.
  */
-function describe(rows: Row[], r: number, own: Row, headings: Heading[]): string {
+function describe(rows: Row[], r: number, own: Row, headings: Heading[]): Row {
   const near = (step: 1 | -1): Row[] => {
     const text: Row[] = [], gaps: number[] = []
     let last = rows[r], pageEnds = true
@@ -233,10 +233,10 @@ function describe(rows: Row[], r: number, own: Row, headings: Heading[]): string
     return step === 1 || (pageEnds && !own.length) ? text : []
   }
   const above = near(-1).reverse()
-  if (own.length && !above.length) return tidy(textOf(own))
+  if (own.length && !above.length) return own
   const all = [...above, ...(own.length ? [own] : []), ...near(1)]
   const other = all.findIndex((row) => Math.abs(textHeight(row) - textHeight(all[0])) > 0.08 * textHeight(all[0]))
-  return tidy(all.slice(0, other < 0 ? all.length : other).map(textOf).join(' '))
+  return all.slice(0, other < 0 ? all.length : other).flat()
 }
 
 const CHARGE = /\b(?:freight|delivery|shipping|packing|packaging|forwarding|handling|transport(?:ation)?|courier|cartage|carriage|postage|insurance|(?:un)?loading|installation|sur-?charge|surge|charges?|fees?)\b/i
@@ -412,9 +412,11 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     if (headerAt >= 0 && isHeader(headingsOf(rows[r]))) continue // the header repeats on the next page
     if (itemText(rows[r], headings)) continue // part of an item's description, never an amount
     let line = readLine(rows[r], headings)
-    if (line && headerAt >= 0 && line.quantity !== null) line.description = describe(rows, r, line.own, headings)
+    let name: Row = []
+    if (line && headerAt >= 0 && line.quantity !== null) name = describe(rows, r, line.own, headings)
     // The heading could not be read, and all that stands beside the numbers is a code. The name is then the text above or below, left of that code.
-    else if (line?.quantity && line.own.length && !/[a-z]/i.test(line.description)) line.description = describe(rows, r, [], [{ column: 'item', x0: 0, x1: 0 }, { ...line.own[0], column: 'hsn' }]) || line.description
+    else if (line?.quantity && line.own.length && !/[a-z]/i.test(line.description)) name = describe(rows, r, [], [{ column: 'item', x0: 0, x1: 0 }, { ...line.own[0], column: 'hsn' }])
+    if (line && name.length) line.description = tidy(textOf(name))
     if (!line?.description) line = null
     // Without a table heading, only trust a row whose quantity × rate equals its amount.
     const proven = line && line.quantity !== null && Math.abs(line.quantity * line.unitPrice! - line.lineDiscount - line.lineTotal!) <= 1 && line.quantity > 0
@@ -428,7 +430,7 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
       const { po, workedOut: guessed, own: _own, ...rest } = line
       if (guessed) workedOut.push(`The quantity of "${line.description}" was not readable. The amount divided by the price gives ${line.quantity}`)
       lines.push({ poReference: po ?? currentPO, ...rest })
-      mark(`Line ${lines.length}`, rows[r])
+      mark(`Line ${lines.length}`, [...rows[r], ...name])
       amountCells.push(rows[r].findLast((w) => toNumber(w.text) !== null)!)
       tableEnd = r + 1
     } else if (findPOs(text).length && (headerAt >= 0 || lines.length)) currentPO = findPOs(text)[0]

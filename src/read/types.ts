@@ -67,7 +67,7 @@ export interface ReadInvoice {
 export type Method = 'PDF_TEXT' | 'OCR'
 
 /** Raise this when the reader learns something new. "Check again" then reads the file afresh instead of reusing the old text. */
-export const READER_VERSION = 2
+export const READER_VERSION = 3
 
 export interface Reading {
   /** Missing on files read before versions were kept. */

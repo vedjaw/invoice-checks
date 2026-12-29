@@ -1,4 +1,5 @@
 /** Turning words on a page into invoice fields. No AI and no per-vendor templates: labels, positions and arithmetic. */
+import { sameCompany } from '../company'
 import { BUYER } from '../config'
 import type { Amount, Box, PageWords, ReadInvoice, ReadLine, Word } from './types'
 
@@ -100,7 +101,19 @@ export function toRows(pages: PageWords[]): Row[] {
         last.y += (y - last.y) / last.row.length
       } else rows.push({ y, height, row: [{ ...w, page }] })
     }
-    return rows.map(({ row }) => joinSplitNumbers(row.sort((a, b) => a.x0 - b.x0)))
+    return rows.map(({ row }) => withoutRupeeSign(joinSplitNumbers(row.sort((a, b) => a.x0 - b.x0))))
+  })
+}
+
+/** OCR does not know ₹. It reads "₹ 50,000.00" as "% 50,000.00", "X 50,000.00" or "0 50,000.00", so a lone mark right in front of an amount is dropped. */
+function withoutRupeeSign(row: Row): Row {
+  const amount = /^\d{1,3}(?:,\d{2,3})*\.\d{2}$/
+  return row.flatMap((w, i) => {
+    if (w.confidence >= 100) return [w] // digital text is exact
+    if (/^[^\d\s(.,-]/.test(w.text) && amount.test(w.text.slice(1))) return [{ ...w, text: w.text.slice(1) }]
+    const next = row[i + 1], gap = next ? next.x0 - w.x1 : Infinity
+    const mark = /^(?:[^\d\s(–—-]|0+)$/.test(w.text) && next && amount.test(next.text) && gap < next.y1 - next.y0 && (!i || gap < w.x0 - row[i - 1].x1)
+    return mark ? [] : [w]
   })
 }
 
@@ -131,11 +144,12 @@ function cells(row: Row, gap = 0.9): Row[] {
 
 // ---------------------------------------------------------------- the reader
 
-type Column = 'sr' | 'po' | 'code' | 'item' | 'qty' | 'unit' | 'rate' | 'discount' | 'amount'
+type Column = 'sr' | 'po' | 'hsn' | 'code' | 'item' | 'qty' | 'unit' | 'rate' | 'discount' | 'amount'
 const HEADINGS: [Column, RegExp][] = [
   ['sr', /^(#|s\.?\s?no\.?|sr\.?(\s?no\.?)?|sl\.?(\s?no\.?)?)$/i],
   ['po', /^(p\.?o\.?|purchase order|order)\s*(no\.?|number|ref\.?|#)?$/i],
-  ['code', /^(item\s?)?(code|sku|part\s?no\.?|hsn.*)$/i],
+  ['hsn', /^(hsn|sac)(\W*(hsn|sac|code|no))*\W*$/i],
+  ['code', /^(item\s?)?(code|sku|part\s?no\.?)$/i],
   ['rate', /^(rate|(unit\s?)?price|unit\s?rate|cost)\b/i],
   ['qty', /^(qty|quantity)\b/i],
   ['unit', /^(unit|uom|per)$/i],
@@ -144,15 +158,86 @@ const HEADINGS: [Column, RegExp][] = [
   ['item', /^(description|particulars|items?|goods|products?|details)\b/i],
 ]
 
-function columnsOf(row: Row): Column[] {
+interface Heading {
+  column: Column
+  x0: number
+  x1: number
+}
+
+function headingsOf(row: Row): Heading[] {
+  const heading = (words: Row): Heading[] => {
+    const column = HEADINGS.find(([, re]) => re.test(textOf(words)))?.[0]
+    return column ? [{ column, x0: words[0].x0, x1: words.at(-1)!.x1 }] : []
+  }
   return cells(row).flatMap((cell) => {
-    const whole = HEADINGS.find(([, re]) => re.test(textOf(cell)))
-    if (whole) return [whole[0]]
+    const whole = heading(cell)
     // Narrow columns can sit close enough to look like one cell, so try word by word as well.
-    return cell.flatMap((w) => HEADINGS.find(([, re]) => re.test(w.text))?.[0] ?? [])
+    return whole.length ? whole : cell.flatMap((w) => heading([w]))
   })
 }
-const isHeader = (columns: Column[]) => columns.includes('amount') && (columns.includes('rate') || columns.includes('qty')) && new Set(columns).size >= 3
+const isHeader = (headings: Heading[]) => {
+  const columns = new Set(headings.map((h) => h.column))
+  return columns.has('amount') && (columns.has('rate') || columns.has('qty')) && columns.size >= 3
+}
+
+const middle = (row: Row) => row.reduce((n, w) => n + (w.y0 + w.y1) / 2, 0) / row.length
+/** The size of the print. In a picture, "paper" is taller than "Desk" in the same print, so words with tails are left out when there are others. */
+function textHeight(row: Row): number {
+  const plain = row.filter((w) => /[A-Z0-9bdfhkl]/.test(w.text) && !/[gjpqyQ,;()]/.test(w.text))
+  const heights = (plain.length ? plain : row).map((w) => w.y1 - w.y0).sort((a, b) => a - b)
+  return heights[heights.length >> 1]
+}
+
+/** An HSN or SAC code is a tax category, not part of the item, so it is taken out by its place under the heading. */
+function withoutHsn(row: Row, headings: Heading[]): Row {
+  const hsn = headings.find((h) => h.column === 'hsn')
+  if (!hsn) return row
+  const off = (w: Token) => Math.abs((w.x0 + w.x1) / 2 - (hsn.x0 + hsn.x1) / 2)
+  const [code] = row.filter((w) => /^\d{4,8}$/.test(w.text) && w.x1 > hsn.x0 && w.x0 < hsn.x1).sort((a, b) => off(a) - off(b))
+  return row.filter((w) => w !== code)
+}
+
+/** Text that sits only under the item heading, such as the second line of a description. Null for any other row. */
+function itemText(row: Row | undefined, headings: Heading[]): Row | null {
+  const at = headings.findIndex((h) => h.column === 'item')
+  if (!row || at < 0) return null
+  const from = headings[at - 1]?.x1 ?? -Infinity, to = headings[at + 1]?.x0 ?? Infinity
+  const words = row.length > 1 && /^\d{1,2}[.)]?$/.test(row[0].text) && row[0].x1 <= from ? row.slice(1) : row
+  const text = textOf(words)
+  return /[a-z]/i.test(text) && !findPOs(text).length && words.every((w) => w.x0 >= from && w.x1 <= to) ? words : null
+}
+
+const tidy = (text: string) => text.replace(/^[\s|.,:;-]+|[\s|,:;-]+$/g, '')
+
+/**
+ * The description of the item on row `r`. When a cell has several lines and the numbers are centred beside them, the name is above the row with the numbers.
+ * The widest gap between two items shows which text belongs to which. Smaller print under the name is a remark, not part of it.
+ */
+function describe(rows: Row[], r: number, own: Row, headings: Heading[]): string {
+  const near = (step: 1 | -1): Row[] => {
+    const text: Row[] = [], gaps: number[] = []
+    let last = rows[r], pageEnds = true
+    for (let i = r + step; rows[i]?.[0].page === rows[r][0].page; i += step) {
+      const words = itemText(rows[i], headings)
+      gaps.push(Math.abs(middle(rows[i]) - middle(last)))
+      if (!words) {
+        pageEnds = false
+        break
+      }
+      text.push(words)
+      last = rows[i]
+    }
+    const widest = Math.max(...gaps)
+    if (widest > gaps[0] * 1.2) return text.slice(0, gaps.findIndex((g) => g > widest / 1.2))
+    // Evenly spaced text belongs to the item above it, unless this is the first item on the page.
+    return step === 1 || (pageEnds && !own.length) ? text : []
+  }
+  const above = near(-1).reverse()
+  if (own.length && !above.length) return tidy(textOf(own))
+  const all = [...above, ...(own.length ? [own] : []), ...near(1)]
+  const other = all.findIndex((row) => Math.abs(textHeight(row) - textHeight(all[0])) > 0.08 * textHeight(all[0]))
+  return tidy(all.slice(0, other < 0 ? all.length : other).map(textOf).join(' '))
+}
 
 const CHARGE = /\b(?:freight|delivery|shipping|packing|packaging|forwarding|handling|transport(?:ation)?|courier|cartage|carriage|postage|insurance|(?:un)?loading|installation|sur-?charge|surge|charges?|fees?)\b/i
 const DISCOUNT = /\b(?:discounts?|disc|rebates?)\b/i
@@ -191,8 +276,9 @@ function splitNumbers(numbers: number[], percents: number[], discountColumn: boo
 }
 
 /** Reads one table row from the right: amount, discount, rate, quantity. */
-function readLine(row: Row, columns: Column[]): (Omit<ReadLine, 'poReference'> & { po: string | null; workedOut: boolean }) | null {
-  let words = row.filter((w) => !/^[|[\]_–—-]+$/.test(w.text) && !/^(rs\.?|inr|₹)$/i.test(w.text))
+function readLine(row: Row, headings: Heading[]): (Omit<ReadLine, 'poReference'> & { po: string | null; workedOut: boolean; own: Row }) | null {
+  const columns = headings.map((h) => h.column)
+  let words = withoutHsn(row, headings).filter((w) => !/^[|[\]_–—-]+$/.test(w.text) && !/^(rs\.?|inr|₹)$/i.test(w.text))
   const po = findPOs(textOf(words))[0] ?? null
   if (po) words = words.filter((w) => !findPOs(w.text).length)
   const numbers: { value: number; at: number }[] = []
@@ -232,12 +318,11 @@ function readLine(row: Row, columns: Column[]): (Omit<ReadLine, 'poReference'> &
   // Everything left of the numbers that were used is the description, including numbers such as "5 ltr" or "70%".
   const first = numbers[numbers.length - used].at
   let left = words.slice(0, unitAt === first - 1 && unitAt >= 0 ? unitAt : first)
-  if (left.length > 1 && /^\d{1,2}[.)]?$/.test(left[0].text)) left = left.slice(1)
+  if ((left.length > 1 || (left.length && columns.includes('sr'))) && /^\d{1,2}[.)]?$/.test(left[0].text)) left = left.slice(1)
   const itemCode = columns.includes('code') && left.length > 1 && /\d/.test(left[0].text) ? left[0].text : null
   if (itemCode) left = left.slice(1)
-  const description = textOf(left).replace(/^[\s|.,:;-]+|[\s|,:;-]+$/g, '')
-  if (!description) return null
-  return { po, itemCode, description, quantity, unit: unit && closestUnit(unit), unitPrice, lineDiscount: discount, lineTotal: amount, workedOut }
+  const description = tidy(textOf(left))
+  return { po, own: left, itemCode, description, quantity, unit: unit && closestUnit(unit), unitPrice, lineDiscount: discount, lineTotal: amount, workedOut }
 }
 
 export function parseInvoice(pages: PageWords[]): ReadInvoice {
@@ -259,15 +344,17 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
       if (!m) continue
       const start = m.index! + m[0].length
       let at = 0
-      const after = rows[r].filter((w) => {
+      const placed = rows[r].map((w) => {
         const from = at
         at += w.text.length + 1
-        return from + w.text.length > start
+        return { w, from, to: from + w.text.length }
       })
+      const after = placed.filter((p) => p.to > start).map((p) => p.w)
       const cell = cells(after)[0] ?? []
       const same = (textOf(cell).match(value) ?? textOf(after).match(value))?.[0]
       if (same) return { text: same, words: after.filter((w) => same.includes(w.text) || w.text.includes(same)) }
-      const labelWords = rows[r].filter((w) => m[0].includes(w.text))
+      // Only the words of this label. "Invoice number" and "Invoice date" are often side by side.
+      const labelWords = placed.filter((p) => p.from < start && p.to > m.index!).map((p) => p.w)
       const [x0, x1] = [Math.min(...labelWords.map((w) => w.x0)), Math.max(...labelWords.map((w) => w.x1))]
       const under = cells(rows[r + 1] ?? []).find((c) => c[0].x0 < x1 && c.at(-1)!.x1 > x0)
       const below = under && textOf(under).match(value)?.[0]
@@ -286,7 +373,7 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   const invoiceNumber = keep('Invoice number', labelled(/\b(?:invoice|inv|bill)\s*(?:no|number|num|#)?\s*[.:#]*\s*(?=\S*\d|$)|\b(?:invoice|bill)\s+(?:no|number)\b\s*[.:]*/i, /\b(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{2,}\b/i))
   const dateValue = /\d{1,2}(?:st|nd|rd|th)?[\s\-/.,]+(?:[A-Za-z]{3,9}|\d{1,2})[\s\-/.,]+\d{4}|\d{4}-\d{2}-\d{2}/
   const invoiceDate = toDate(keep('Invoice date', labelled(/\b(?:invoice|bill)\s*date\b\s*[:.]*/i, dateValue) ?? labelled(/(?<!due |delivery |order |po )\bdated?\b\s*[:.]*/i, dateValue)) ?? '')
-  const bankAccount = keep('Bank account', labelled(/\b(?:account|a\/?c)\s*(?:no|number|num)\b\s*[.:]*/i, /\d{9,18}/))
+  const bankAccount = keep('Bank account', labelled(/\b(?:account|a\/?c)\s*(?:no|number|num)\b\s*[.:]*/i, /\d{9,18}/) ?? labelled(/\b(?:account|a\/?c)\b\s*[.:#-]*\s*(?=\d{9})/i, /\d{9,18}/))
   const bankIfsc = keep('IFSC', labelled(/\bifsc\b(?:\s*code)?\s*[.:]*/i, /\b[A-Z]{4}[0O][A-Z0-9]{6}\b/i))?.toUpperCase().replace(/^([A-Z]{4})O/, '$10') ?? null
 
   let vendorGstin: string | null = null
@@ -300,13 +387,20 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   }
   const billTo = texts.findIndex((t) => /\b(bill(ed)?|invoice|ship)\b.*\bto\b|^customer$/i.test(t))
   const top = rows.slice(0, billTo > 0 ? billTo : 8).flatMap((row) => cells(row, 1.6))
-  const nameCell = top.find((c) => /\b(pvt|private|ltd|limited|llp|inc|company|co|enterprises|traders|stores|works|supplies)\b\.?$/i.test(textOf(c)))
-  const vendorName = nameCell ? textOf(nameCell) : null
+  // "Seller: ...", "Beneficiary: ..." or "For ..." in front of a name.
+  const before = /^(?:(?:(?:sold|issued|supplied) by|(?:seller|supplier|vendor|company|beneficiary|account|a\/?c)(?: (?:name|holder))?|from|name)\s*[:-]\s*|(?:sold by|issued by|for|from)\s+)/i
+  const companyIn = (cell: Row) => {
+    const name = textOf(cell).replace(before, '')
+    return /\b(pvt|private|ltd|limited|llp|inc|company|co|enterprises|traders|stores|works|supplies)\b\.?$/i.test(name) && !sameCompany(name, BUYER.name) ? name : null
+  }
+  // With no name at the top, for example because it is part of a logo, the payment details and the signature still say who is billing.
+  const nameCell = top.find((c) => companyIn(c)) ?? rows.flatMap((row) => cells(row, 1.6)).find((c) => before.test(textOf(c)) && companyIn(c))
+  const vendorName = nameCell ? companyIn(nameCell) : null
   if (nameCell) mark('Vendor', nameCell)
 
   // The table
-  const headerAt = rows.findIndex((row) => isHeader(columnsOf(row)))
-  const columns = headerAt >= 0 ? columnsOf(rows[headerAt]) : []
+  const headerAt = rows.findIndex((row) => isHeader(headingsOf(row)))
+  const headings = headerAt >= 0 ? headingsOf(rows[headerAt]) : []
   const lines: ReadLine[] = []
   const charges: Amount[] = [], taxes: Amount[] = []
   const amountCells: Token[] = []
@@ -315,8 +409,13 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   let tableEnd = headerAt >= 0 ? headerAt + 1 : 0
   for (let r = tableEnd; r < rows.length; r++) {
     const text = texts[r]
-    if (headerAt >= 0 && isHeader(columnsOf(rows[r]))) continue // the header repeats on the next page
-    const line = readLine(rows[r], columns)
+    if (headerAt >= 0 && isHeader(headingsOf(rows[r]))) continue // the header repeats on the next page
+    if (itemText(rows[r], headings)) continue // part of an item's description, never an amount
+    let line = readLine(rows[r], headings)
+    if (line && headerAt >= 0 && line.quantity !== null) line.description = describe(rows, r, line.own, headings)
+    // The heading could not be read, and all that stands beside the numbers is a code. The name is then the text above or below, left of that code.
+    else if (line?.quantity && line.own.length && !/[a-z]/i.test(line.description)) line.description = describe(rows, r, [], [{ column: 'item', x0: 0, x1: 0 }, { ...line.own[0], column: 'hsn' }]) || line.description
+    if (!line?.description) line = null
     // Without a table heading, only trust a row whose quantity × rate equals its amount.
     const proven = line && line.quantity !== null && Math.abs(line.quantity * line.unitPrice! - line.lineDiscount - line.lineTotal!) <= 1 && line.quantity > 0
     if (line && proven && isChargeRow(line.description)) {
@@ -326,7 +425,7 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     }
     if (lines.length && SUMMARY.test(text) && !(line && proven && !ONLY_A_LABEL.test(line.description))) break
     if (line && (headerAt >= 0 || proven)) {
-      const { po, workedOut: guessed, ...rest } = line
+      const { po, workedOut: guessed, own: _own, ...rest } = line
       if (guessed) workedOut.push(`The quantity of "${line.description}" was not readable. The amount divided by the price gives ${line.quantity}`)
       lines.push({ poReference: po ?? currentPO, ...rest })
       mark(`Line ${lines.length}`, rows[r])
@@ -341,6 +440,8 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     const values = row.slice(Math.max(0, from)).filter((w, i, all) => !w.text.endsWith('%') && all[i + 1]?.text !== '%').map((w) => toNumber(w.text)).filter((n) => n !== null)
     return values.at(-1) ?? null
   }
+  /** Sentences mention tax and totals too: "Both GST registrations are in Karnataka (state code 29)". An amount has paise or commas, or sits where amounts are. */
+  const looksLikeMoney = (row: Row, amount: number) => row.some((w) => toNumber(w.text) === amount && /[.,]\d{2}\D*$|,\d{3}\D*$/.test(w.text))
   /** A real discount or charge ends its row, under the Amount column. "Delivery within 7 days" and "Insurance policy 4451" do not. */
   const inAmountColumn = (row: Row): boolean => {
     const cell = row.filter((w) => !/^(\W+|only|inr|rs\.?|cr|dr)$/i.test(w.text)).at(-1)
@@ -349,7 +450,7 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     return !amountCells.length || (cell.x1 > Math.min(...amountCells.map((w) => w.x0)) - slack && cell.x0 < Math.max(...amountCells.map((w) => w.x1)) + slack)
   }
   const discounts: number[] = []
-  let subtotal: number | null = null, total: number | null = null
+  let subtotal: number | null = null, total: number | null = null, allTax: Amount | null = null
   for (let r = tableEnd; r < rows.length; r++) {
     // A remark such as "All prices include GST." can share the row with "Total". The label nearest the amount is the one that counts.
     const own = cells(rows[r], 3).findLast((c) => SUMMARY.test(textOf(c)))
@@ -364,13 +465,20 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
       // "Amount after discount" is a running total, not a discount.
       if (inAmountColumn(rows[r]) && !/\b(?:after|before)\s+(?:\w+\s+)?(?:discounts?|disc|rebates?)\b/i.test(text)) discounts.push(Math.abs(amount))
     }
-    else if (/gst|vat/i.test(m[0]) && !/\bamount\s*\(?incl/i.test(text)) taxes.push({ label, amount })
-    else if (/total|payable|due|gst|vat/i.test(m[0])) { // "Amount incl. GST" is a total too
+    else if (/gst|vat/i.test(m[0]) && !/\bamount\s*\(?incl/i.test(text)) {
+      if (looksLikeMoney(rows[r], amount) || inAmountColumn(rows[r])) taxes.push({ label, amount })
+    } else if (/^total\s+(?:[cisu]?gst|tax(?:es)?|vat)\b(?!\s*\(?(?:incl|invoice))/i.test(text.slice(m.index))) {
+      if (looksLikeMoney(rows[r], amount) || inAmountColumn(rows[r])) allTax = { label, amount } // CGST and SGST added up
+    } else if (/total|payable|due|gst|vat/i.test(m[0])) { // "Amount incl. GST" is a total too
+      const last = rows[r].filter((w) => !/^\W*(?:only|inr|rupees|rs|cr|dr)?\W*$/i.test(w.text)).at(-1)
+      if (!looksLikeMoney(rows[r], amount) && (!last || toNumber(last.text) !== amount)) continue // "Total due within 30 days"
       total = amount
       boxes.splice(0, boxes.length, ...boxes.filter((b) => b.label !== 'Total'))
       mark('Total', rows[r].filter((w) => toNumber(w.text) === amount))
     } else if (inAmountColumn(rows[r])) charges.push({ label, amount })
   }
+
+  if (!taxes.length && allTax) taxes.push(allTax)
 
   // The same discount is often printed on the item and again in the totals. It is taken off once, if that is what makes the total add up.
   const [onItems, all] = [sum(lines.map((l) => l.lineDiscount)), sum(discounts)]

@@ -22,6 +22,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
 OUT = Path(__file__).resolve().parent.parent / "public" / "samples"
+TESTS = Path(__file__).resolve().parent.parent / "tests" / "files"  # only used by the tests, not shown on the page
 FONTS = Path("/System/Library/Fonts/Supplemental")
 for font in ("Arial", "Georgia", "Courier New", "Trebuchet MS", "Verdana"):
     pdfmetrics.registerFont(TTFont(font, FONTS / f"{font}.ttf"))
@@ -308,6 +309,52 @@ def malabar(number, date, po, lines):
     return p.done()
 
 
+def boxed(seller, number, date, po, lines):
+    """Everything in boxes: labels side by side above their values, an HSN column, no units, and two lines of text per item with the numbers centred beside them.
+    This font has no rupee sign, which also happens on real invoices."""
+    navy = colors.HexColor("#18324a")
+    p = Page("Verdana", f"Invoice {number}")
+    y = H - 30 * mm
+    p.text(L, y, seller.upper(), 17, True, color=navy)
+    p.text(R, y, "TAX INVOICE", 17, True, "right", navy)
+    p.block(L, y - 16, ["2 Imaginary Lane, Bengaluru, Karnataka", "GSTIN: 29AAKCK4821M1Z5"], 8)
+    y -= 62
+    quarter = (R - L) / 4
+    for i, (label, value) in enumerate([("INVOICE NUMBER", number), ("INVOICE DATE", date), ("DUE DATE", "29 Jan 2027"), ("PO NUMBER", po)]):
+        p.text(L + 8 + i * quarter, y, label, 7, True, color=colors.grey)
+        p.text(L + 8 + i * quarter, y - 19, value, 8.5, True)
+    half = (L + R) / 2
+    y -= 50
+    p.text(L + 8, y, "BILL TO", 8.5, True, color=navy)
+    p.text(half + 8, y, "SELLER", 8.5, True, color=navy)
+    p.block(L + 8, y - 20, BUYER, 8, 11.5)
+    p.block(half + 8, y - 20, [seller, "2 Imaginary Lane, Bengaluru, Karnataka", "GSTIN: 29AAKCK4821M1Z5"], 8, 11.5)
+    y -= 84
+    p.c.setFillColor(navy)
+    p.c.rect(L, y - 10, R - L, 26, fill=1, stroke=0)
+    cols = [(L + 6, "#", "left"), (L + 31, "ITEM DESCRIPTION", "left"), (L + 236, "HSN", "center"), (L + 288, "QTY", "center"), (R - 104, "UNIT PRICE", "right"), (R - 6, "TAXABLE VALUE", "right")]
+    for x, label, align in cols:
+        p.text(x, y, label, 7, True, align, colors.white)
+    for i, (item, remark, hsn, q, price) in enumerate(lines, 1):
+        y -= 36
+        p.text(L + 31, y + 5.7, item, 8.5)
+        p.text(L + 31, y - 5.8, remark, 7, color=colors.grey)
+        for (x, _l, align), value in zip([cols[0], *cols[2:]], [str(i), hsn, str(q), "₹ " + money(price), "₹ " + money(q * price)]):
+            p.text(x, y, value, 8, align=align)
+        p.rule(y - 16, color=colors.lightgrey)
+    taxable = sum(q * price for *_, q, price in lines)
+    y -= 44
+    p.block(L, y - 9, ["*TAX TREATMENT", "Both GST registrations are in Karnataka (state code 29). Intra-state", "supply; CGST and SGST apply."], 7, 10)
+    for label, amount in [("Taxable value", taxable), ("CGST @ 9%", taxable * 0.09), ("SGST @ 9%", taxable * 0.09), ("Total GST @ 18%", taxable * 0.18), ("GRAND TOTAL", taxable * 1.18)]:
+        p.text(half + 36, y, label, 8, "otal" in label or "TOTAL" in label)
+        p.text(R - 6, y, "₹ " + money(amount), 8, align="right")
+        y -= 21
+    p.block(L + 8, y - 20, ["*BANK & REMITTANCE DETAILS", f"Beneficiary: {seller}", "Account: 000111222333", "IFSC: TEST0000001"], 8, 12)
+    p.block(half + 8, y - 20, ["*PAYMENT TERMS", "Total due within 30 days of the invoice date."], 8, 12)
+    p.text(L, y - 92, f"For {seller}", 8.5, True)
+    return p.done()
+
+
 # ---------------------------------------------------------------- turning a page into an image, a scan or a photo
 
 def render(pdf: bytes, dpi: int) -> Image.Image:
@@ -366,6 +413,14 @@ def image_pdf(image: Image.Image) -> bytes:
 LAPTOP = "Arvo Laptop A5420 14-inch"
 
 
+def make_test_files():
+    """The same invoice twice. The first uses the tax number and bank account of Kaveri Tek Supplies under another company's name."""
+    TESTS.mkdir(parents=True, exist_ok=True)
+    lines = [(LAPTOP, "Standard configuration, delivery included", "8471", 2, 50000)]
+    for name, seller, number in [("boxed-other-company.pdf", "Kaveri Studio Pvt Ltd", "KS/26-27/0966"), ("boxed.pdf", "Kaveri Tek Supplies Pvt Ltd", "KTS/26-27/1070")]:
+        (TESTS / name).write_bytes(boxed(seller, number, "30 Dec 2026", "PO-2026-002", lines))
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     save = lambda name, data: (OUT / name).write_bytes(data)
@@ -412,6 +467,8 @@ def main():
     # The PO price is 7,500. The discount brings the total back to what 4 cost on the PO.
     jpg("13-discount-hides-price.jpg", render(kaveri("KTS-1062", "29 Dec 2026", "PO-2026-004", [
         (None, "", "Arvo Docking Station D310", 4, "pcs", 8250)], 3000, discount_label="Special discount"), 210), 88)
+
+    make_test_files()
     for f in sorted(OUT.iterdir()):
         print(f"{f.stat().st_size / 1024:7.0f} KB  {f.name}")
 

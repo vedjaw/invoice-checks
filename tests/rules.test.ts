@@ -8,8 +8,12 @@ const one = (over: Parameters<typeof reading>[0]) => typedWorld().then(async (w)
 test.each([
   ['unknown vendor', { vendorName: 'Nobody Ltd', vendorGstin: null }, 'ON_HOLD', 'Vendor not found'],
   ['name matches but tax number differs', { vendorGstin: '29ZZZZZ0000Z1Z5' }, 'ON_HOLD', 'Vendor tax number does not match'],
+  ["tax number of a vendor under another company's name", { vendorName: 'Kaveri Studio Pvt Ltd' }, 'ON_HOLD', 'Company name does not match the tax number'],
+  ['tax number matches, name typed another way', { vendorName: 'M/S KAVERI TEK SUPPLIES PRIVATE LIMITED' }, 'APPROVED', 'Matches PO-2026-002'],
+  ['tax number matches, name unreadable', { vendorName: null }, 'ON_HOLD', 'Vendor name could not be read'],
   ['tax number unreadable, name matches', { vendorGstin: null }, 'APPROVED', 'Matches PO-2026-002'],
   ['bank account changed', { bankAccount: '999999999999' }, 'ON_HOLD', 'Bank details have changed'],
+  ['bank account unreadable next to an IFSC', { bankAccount: null }, 'ON_HOLD', 'Bank account number could not be read'],
   ['IFSC changed', { bankIfsc: 'TEST0009999' }, 'ON_HOLD', 'Bank details have changed'],
   ["another vendor's PO", { poNumbers: ['PO-2026-005'] }, 'ON_HOLD', 'PO-2026-005 is not valid for this vendor'],
   ['invoice number missing', { invoiceNumber: null }, 'ON_HOLD', 'Missing invoice number'],

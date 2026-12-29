@@ -14,13 +14,14 @@ Everything runs in the browser. There is no server.
 |---|---|---|
 | 1. Received | Save the file, refuse exact copies | `src/engine/pipeline.ts` |
 | 2. Read | Digital PDF: take the text. Scan or photo: straighten, even out the light, OCR (Tesseract) | `src/read/` |
-| 3. Vendor and duplicates | Tax number, bank details, earlier invoices | `src/engine/rules.ts` |
+| 3. Vendor and duplicates | Tax number, company name, bank details, earlier invoices | `src/engine/rules.ts` |
 | 4. POs found | Does each PO exist, belong to this vendor, and stay open? | `src/engine/rules.ts` |
 | 5. Lines matched | Item code, then same words, then model number, then AI | `src/engine/matching.ts` |
 | 6. Numbers checked | Price, tax, total, and quantity against what earlier invoices already used. Tax inside the prices is taken out first | `src/engine/rules.ts` |
 | 7. Decision | One result per PO, then one for the invoice | `src/engine/pipeline.ts` |
 
 - **Database:** PostgreSQL running in the browser ([PGlite](https://pglite.dev)). 11 tables in `src/db/schema.ts`, sample data in `src/db/seed.ts`. Each visitor has their own copy, kept in their browser.
+- **Who is billing:** the tax number finds the vendor, and the company name has to agree with it. A tax number is printed on every invoice, so anyone can copy one. Capitals, spaces and "Pvt" or "Private" make no difference. Any other name is held, and so is a name or bank account number that cannot be read.
 - **AI is a fallback.** It is asked only about lines the rules cannot match. Its suggestion is used only if the model number, or the unit and price, agree. It uses free models through OpenRouter.
 - **Tax inside the prices:** the arithmetic decides. If the lines alone add up to the total, tax is inside them, so it is taken out before comparing with the PO. If no tax is shown and the price is then far below the PO, the invoice is held, because the vendor may have forgotten the tax.
 - **Discounts:** the price compared with the PO is always the one before any discount, so a discount cannot hide a price increase. Discounts can be on an item or on the whole invoice, in rupees or as a percentage. One that is printed in both places is taken off once.
@@ -37,7 +38,7 @@ npm run dev
 npm test
 ```
 
-`uv run tools/make_samples.py` recreates the sample invoices (on a Mac, for the fonts).
+`uv run tools/make_samples.py` recreates the sample invoices and the two in `tests/files` (on a Mac, for the fonts).
 
 ## Limits
 

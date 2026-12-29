@@ -19,7 +19,7 @@ interface Row {
   ms: number | null
 }
 
-const load = `SELECT i.invoice_id, vendor_invoice_number, file_name, legal_name, invoice_total, approved_amount, i.status, i.decision, is_sample_history, received_at,
+const load = `SELECT i.invoice_id, vendor_invoice_number, file_name, COALESCE(legal_name, extracted_data->'invoice'->>'vendorName') AS legal_name, invoice_total, approved_amount, i.status, i.decision, is_sample_history, received_at,
   (SELECT SUM(milliseconds)::int FROM run_steps WHERE run_id = (SELECT MAX(run_id) FROM runs r WHERE r.invoice_id = i.invoice_id)) AS ms
   FROM invoices i LEFT JOIN vendors USING (vendor_id) ORDER BY i.invoice_id DESC`
 

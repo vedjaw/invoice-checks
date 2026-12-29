@@ -1,4 +1,5 @@
 /** Every check, as plain functions: values in, findings out. No AI and no database. */
+import { sameCompany } from '../company'
 import { RULES } from '../config'
 import type { ReadInvoice } from '../read/types'
 import { cleanNumber, cleanUnit, usesOf, type InvoiceLine, type Match, type POLine, type Use } from './matching'
@@ -52,10 +53,24 @@ export function checkReading(inv: ReadInvoice): Finding[] {
 
 // ---------------------------------------------------------------- vendor
 
+/** The tax number finds the vendor and the name has to agree. Tax numbers are printed on every invoice, so one alone proves nothing. */
 export function findVendor(name: string | null, gstin: string | null, vendors: Vendor[]): { vendor: Vendor | null; how: string; finding?: Finding } {
   const byTax = gstin && vendors.find((v) => v.gstin === gstin)
-  if (byTax) return { vendor: byTax, how: 'tax number (GSTIN)' }
-  const byName = name && vendors.find((v) => cleanNumber(v.legal_name) === cleanNumber(name))
+  if (byTax && !name) {
+    return { vendor: byTax, how: '', finding: { rule: 'V6', result: 'HOLD', headline: 'Vendor name could not be read', detail: `Tax number ${gstin} belongs to ${byTax.legal_name}, but no company name could be read on the invoice to confirm it.`, next: 'Check who sent the invoice' } }
+  }
+  if (byTax && !sameCompany(name!, byTax.legal_name)) {
+    return {
+      vendor: byTax, how: '',
+      finding: {
+        rule: 'V5', result: 'HOLD', headline: 'Company name does not match the tax number',
+        detail: `The invoice is from ${name}, but tax number ${gstin} belongs to ${byTax.legal_name} on our vendor list.`,
+        next: `Call ${byTax.legal_name} on the number we already have (${byTax.contact_phone}) and ask if this invoice is theirs`,
+      },
+    }
+  }
+  if (byTax) return { vendor: byTax, how: 'tax number (GSTIN), and the name agrees' }
+  const byName = name && vendors.find((v) => sameCompany(name, v.legal_name))
   if (byName && !gstin) return { vendor: byName, how: 'name, because the tax number was not readable' }
   if (byName) {
     return { vendor: byName, how: 'name', finding: { rule: 'V3', result: 'HOLD', headline: 'Vendor tax number does not match', detail: `The name matches ${byName.legal_name}, but the invoice shows tax number ${gstin}. Our record says ${byName.gstin}.`, next: "Check the vendor's tax registration" } }
@@ -76,6 +91,8 @@ export function checkVendor(vendor: Vendor, inv: ReadInvoice): Finding[] {
       detail: 'The bank details on the invoice are not the ones on our vendor record. This is a common fraud pattern.',
       next: `Call the vendor on the number we already have (${vendor.contact_phone}), not one printed on the invoice`,
     })
+  } else if (inv.bankIfsc && !inv.bankAccount) {
+    found.push({ rule: 'V4', result: 'HOLD', headline: 'Bank account number could not be read', detail: 'The invoice shows bank details, but no account number could be read, so it cannot be compared with our vendor record.', next: 'Compare the account number on the document with our vendor record' })
   }
   return found
 }

@@ -83,7 +83,8 @@ async function pdfWords(page: PdfJs.PDFPageProxy): Promise<PageWords> {
     if (!('str' in item) || !item.str.trim()) continue
     const size = Math.hypot(item.transform[2], item.transform[3])
     const each = item.width / item.str.length
-    for (const m of item.str.matchAll(/\S+/g)) {
+    // A symbol that is missing from the PDF's font, often ₹, comes out as a control character, which the database refuses.
+    for (const m of item.str.matchAll(/[^\s\p{Cc}\uFFFD]+/gu)) {
       const x0 = item.transform[4] + m.index * each
       const base = height - item.transform[5]
       words.push({ text: m[0], x0, x1: x0 + m[0].length * each, y0: base - size * 0.75, y1: base + size * 0.2, confidence: 100 })

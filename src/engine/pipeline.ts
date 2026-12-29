@@ -167,14 +167,15 @@ async function vendorAndDuplicates(c: Context): Promise<StepResult> {
   const { vendor, how, finding } = r.findVendor(inv.vendorName, inv.vendorGstin, rows)
   if (!vendor) return { summary: 'Vendor not found', findings: [finding!], stop: true }
   c.vendor = vendor
-  await db.query(`UPDATE invoices SET vendor_id = $2 WHERE invoice_id = $1`, [c.invoiceId, vendor.vendor_id])
+  // An invoice in another company's name is not saved under this vendor, so it can never get in the way of their real invoices.
+  await db.query(`UPDATE invoices SET vendor_id = $2 WHERE invoice_id = $1`, [c.invoiceId, finding?.rule === 'V5' ? null : vendor.vendor_id])
   const others = await db.query<r.OtherInvoice>(
     `SELECT vendor_invoice_number, clean_invoice_number, invoice_date, invoice_total, status FROM invoices
      WHERE vendor_id = $1 AND invoice_id <> $2 AND status IN ('APPROVED','PARTIALLY_APPROVED','ON_HOLD') ORDER BY invoice_id`, [vendor.vendor_id, c.invoiceId])
   const about = [...(finding ? [finding] : []), ...r.checkVendor(vendor, inv)]
   const duplicates = r.checkDuplicates(inv, others.rows)
   const checks = finding ? [] : [`Vendor is ${vendor.legal_name}, found by ${how}`]
-  if (!about.length) checks.push(inv.bankAccount ? 'Bank details match our record' : 'No bank details printed')
+  if (!about.length) checks.push(inv.bankAccount ? 'Bank details match our record' : 'No bank details found on the invoice')
   if (!duplicates.length) checks.push('Not a duplicate')
   const findings = [...duplicates, ...about]
   return { summary: findings[0]?.headline ?? `${vendor.legal_name}, not a duplicate`, checks, findings, stop: duplicates.some((f) => f.result === 'REJECT') }

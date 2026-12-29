@@ -3,7 +3,7 @@ import type * as PdfJs from 'pdfjs-dist'
 import { MAX_PAGES } from '../config'
 import { evenLight, findPaper, straighten, toGray, toRgba, type Gray } from './image'
 import { parseInvoice } from './parse'
-import { ReadFailed, type PageWords, type Reading } from './types'
+import { READER_VERSION, ReadFailed, type PageWords, type Reading } from './types'
 
 /** The few things that differ between a browser and the test runner. */
 export interface Platform {
@@ -25,7 +25,7 @@ export async function readFile(bytes: Uint8Array, type: string, platform: Platfo
     throw new ReadFailed('The picture is damaged and cannot be opened.')
   }
   const { words, notes, corners } = await readPicture(toGray(image), platform, progress)
-  return { invoice: parseInvoice([words]), method: 'OCR', notes, corners: [corners] }
+  return { version: READER_VERSION, invoice: parseInvoice([words]), method: 'OCR', notes, corners: [corners] }
 }
 
 export async function openPdf(bytes: Uint8Array, platform: Pick<Platform, 'pdfjs' | 'pdfOptions'>): Promise<PdfJs.PDFDocumentProxy> {
@@ -63,6 +63,7 @@ async function readPdf(bytes: Uint8Array, platform: Platform, progress: Progress
       corners.push(picture.corners)
     }
     return {
+      version: READER_VERSION,
       invoice: parseInvoice(pages),
       method: scanned ? 'OCR' : 'PDF_TEXT',
       corners,
@@ -91,7 +92,7 @@ async function pdfWords(page: PdfJs.PDFPageProxy): Promise<PageWords> {
   return { width, height, words }
 }
 
-const TARGET_WIDTH = 1700 // about 200 dots per inch for A4, which is what OCR likes
+const TARGET_WIDTH = 2000 // about 240 dots per inch for A4. At 1700, small print such as the tax number was sometimes misread
 
 async function readPicture(original: Gray, platform: Platform, progress: Progress): Promise<{ words: PageWords; notes: string[]; corners: Reading['corners'][number] }> {
   let image = original

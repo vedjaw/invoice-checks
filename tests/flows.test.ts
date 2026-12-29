@@ -97,3 +97,15 @@ test('file types and shares', async () => {
   await expect(receive(w.db, 'IMG_1.HEIC', new TextEncoder().encode('xxxxftypheic'))).rejects.toThrow(/exported as JPG/)
   expect(share(100, [1, 1, 1])).toEqual([33.33, 33.33, 33.34])
 })
+
+test('Check again reads the file afresh when the reader has improved since', async () => {
+  const w = await typedWorld()
+  const missed = reading({ lines: [{ description: 'Arvo Laptop A5420 14-inch', quantity: 2, unitPrice: 50000 }], discount: 0, total: 112100 })
+  const held = await w.send(missed)
+  expect(held.status).toBe('ON_HOLD')
+  // Same reader: the saved text is reused. Older reader: the file is read again.
+  expect((await w.again(held.id)).status).toBe('ON_HOLD')
+  await w.db.query(`UPDATE invoices SET extracted_data = extracted_data - 'version' WHERE invoice_id = $1`, [held.id])
+  w.queue.push(reading({ lines: missed.lines as never, discount: 5000 }))
+  expect(await w.again(held.id)).toMatchObject({ status: 'APPROVED', approved: 112100 })
+})

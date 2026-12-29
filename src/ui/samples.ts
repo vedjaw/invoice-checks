@@ -15,7 +15,7 @@ export const SAMPLE_GROUPS: SampleGroup[] = [
     title: 'One invoice, many POs',
     about: 'Each PO on the invoice gets its own decision.',
     samples: [
-      { file: '01-one-po.pdf', title: 'Clean invoice, 1 PO', kind: 'PDF', expect: 'Approved' },
+      { file: '01-one-po.pdf', title: 'Clean invoice, 1 PO', kind: 'PDF', expect: 'Approved, with a discount and freight' },
       { file: '02-three-pos.pdf', title: '3 POs, all correct', kind: 'PDF', expect: 'All 3 approved' },
       { file: '03-three-pos-one-wrong.jpg', title: '3 POs, 1 is wrong', kind: 'Scan', expect: '2 approved, 1 on hold' },
     ],
@@ -40,6 +40,8 @@ export const SAMPLE_GROUPS: SampleGroup[] = [
       { file: '09-different-wording.pdf', title: "Vendor's own product names", kind: 'PDF', expect: 'Needs the AI helper, or a person' },
       { file: '10-tax-included.jpg', title: 'Tax already inside the prices', kind: 'Picture', expect: 'Approved, tax is taken out before comparing' },
       { file: '11-bundled-line.pdf', title: 'Several items billed as 1 lot', kind: 'PDF', expect: 'On hold until a person confirms the match' },
+      { file: '12-discounts.pdf', title: 'Discounts on items and on the total', kind: 'PDF', expect: 'Approved, prices are compared before discounts' },
+      { file: '13-discount-hides-price.jpg', title: 'Price increase hidden by a discount', kind: 'Picture', expect: 'On hold, though the total equals the PO' },
     ],
   },
 ]

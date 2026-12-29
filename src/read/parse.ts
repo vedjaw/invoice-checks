@@ -154,57 +154,90 @@ function columnsOf(row: Row): Column[] {
 }
 const isHeader = (columns: Column[]) => columns.includes('amount') && (columns.includes('rate') || columns.includes('qty')) && new Set(columns).size >= 3
 
-const SUMMARY = /\b(sub\s?-?total|goods total|taxable|discount|freight|delivery|shipping|packing|handling|transport|[cisu]gst|\bgst\b|\bvat\b|round|grand total|net payable|amount (due|payable)|balance due|total)\b/i
+const CHARGE = /\b(?:freight|delivery|shipping|packing|packaging|forwarding|handling|transport(?:ation)?|courier|cartage|carriage|postage|insurance|(?:un)?loading|installation|sur-?charge|surge|charges?|fees?)\b/i
+const DISCOUNT = /\b(?:discounts?|disc|rebates?)\b/i
+const SUMMARY = new RegExp(String.raw`\b(?:sub\s?-?total|goods total|taxable|[cisu]gst|gst|vat|round|grand total|net payable|amount (?:due|payable)|balance due|total)\b|${CHARGE.source}|${DISCOUNT.source}`, 'i')
 
-/** Reads one table row from the right: amount, rate, quantity. Quantity × rate must equal the amount, which also catches OCR slips. */
-function readLine(row: Row, columns: Column[]): (Omit<ReadLine, 'poReference'> & { po: string | null }) | null {
-  let words = row.filter((w) => !/^[|[\]_—-]+$/.test(w.text) && !/^(rs\.?|inr|₹)$/i.test(w.text))
+/** The whole text is only a label, such as "Less: Discount" or "Total". "Round table" and "Discount voucher" are products. */
+const ONLY_A_LABEL = /^\W*(?:less\W+)?(?:(?:trade|cash|special|bulk|volume|festive|additional|extra|item|total|grand|net)\s+)*(?:sub\s?-?total|total|taxable(?: value)?|[cisu]?gst|vat|round(?:ing)?(?:\s?off)?|discounts?|disc|rebates?)\W*(?:\d+(?:\.\d+)?\s?%?\W*)?$/i
+/** "Freight charges" or "Packing & forwarding" as a table row is a charge. "Packing tape" is a product, and installation may be on the PO. */
+const EXTRA_WORDS = new RegExp(String.raw`^(?:(?:other|extra|misc\w*|additional|fuel|service|convenience|platform|local|peak|and|cost|${CHARGE.source})[\s&+/,.:-]*)+$`, 'i')
+const isChargeRow = (description: string) => CHARGE.test(description) && EXTRA_WORDS.test(description) && !/installation/i.test(description)
+
+const near = (a: number, b: number) => Math.abs(a - b) <= 1
+const sum = (values: number[]) => Math.round(values.reduce((a, b) => a + b, 0) * 100) / 100
+
+/**
+ * Which numbers in a row are the quantity, the price and the discount? The arithmetic decides: quantity × price − discount = amount.
+ * The discount may be in rupees or a percentage, with or without a % sign. A percentage that does not fit is something else, such as a tax rate.
+ */
+function splitNumbers(numbers: number[], percents: number[], discountColumn: boolean): { used: number; pair: [number, number] | null; discount: number } {
+  const amount = numbers.at(-1)!
+  const [a, b, c] = [numbers.at(-4), numbers.at(-3), numbers.at(-2)!]
+  if (b === undefined) return { used: 2, pair: null, discount: 0 }
+  const three = (discount: number) => ({ used: 3, pair: [b, c] as [number, number], discount: sum([discount]) })
+  const four = (discount: number) => ({ used: 4, pair: [a!, b] as [number, number], discount: sum([discount]) })
+  if (near(b * c, amount)) return three(0)
+  const percent = percents.find((p) => near(b * c * (1 - p / 100), amount))
+  if (percent !== undefined) return three((b * c * percent) / 100)
+  if (a !== undefined) {
+    if (near(a * b - Math.abs(c), amount)) return four(Math.abs(c))
+    if (Math.abs(c) <= 100 && near(a * b * (1 - Math.abs(c) / 100), amount)) return four((a * b * Math.abs(c)) / 100)
+    if (near(a * b, amount)) return four(0) // the amount is before the discount, which is then taken off in the totals
+    // Nothing fits, so the line will be held. Keep the reading that comes closest, so the reason makes sense.
+    if (discountColumn && Math.abs(a * b - amount) < Math.abs(b * c - amount)) return four(Math.abs(c) <= 100 ? (a * b * Math.abs(c)) / 100 : Math.abs(c))
+  }
+  return three(discountColumn && percents.length ? (b * c * percents[0]) / 100 : 0)
+}
+
+/** Reads one table row from the right: amount, discount, rate, quantity. */
+function readLine(row: Row, columns: Column[]): (Omit<ReadLine, 'poReference'> & { po: string | null; workedOut: boolean }) | null {
+  let words = row.filter((w) => !/^[|[\]_–—-]+$/.test(w.text) && !/^(rs\.?|inr|₹)$/i.test(w.text))
   const po = findPOs(textOf(words))[0] ?? null
   if (po) words = words.filter((w) => !findPOs(w.text).length)
-  const numbers: number[] = []
-  let unit: string | null = null
-  let end = words.length
-  while (end > 0) {
-    const text = words[end - 1].text
+  const numbers: { value: number; at: number }[] = []
+  const percents: number[] = []
+  let unit: string | null = null, unitAt = -1
+  for (let i = words.length - 1; i >= 0; i--) {
+    const text = words[i].text
     const joined = text.match(/^(\d+(?:\.\d+)?)([a-z]{2,5})\.?$/i) // "10nos"
+    const percent = text.match(/^\(?(\d+(?:\.\d+)?)%\)?$/)
     const value = toNumber(text)
-    if (value !== null) numbers.unshift(value)
+    if (percent) percents.unshift(Number(percent[1]))
+    else if (text === '%' && i > 0 && toNumber(words[i - 1].text) !== null) percents.unshift(toNumber(words[--i].text)!)
+    else if (value !== null) numbers.unshift({ value, at: i })
     else if (joined && closestUnit(joined[2])) {
-      numbers.unshift(Number(joined[1]))
+      numbers.unshift({ value: Number(joined[1]), at: i })
       unit = joined[2]
-    } else if (closestUnit(text) && !unit && numbers.length) unit = text
+    } else if (closestUnit(text) && !unit && numbers.length) [unit, unitAt] = [text, i]
     else break
-    end--
   }
   if (numbers.length < 2) return null
 
-  const near = (a: number, b: number) => Math.abs(a - b) <= 1
-  const amount = numbers.at(-1)!
+  const amount = numbers.at(-1)!.value, last = numbers.at(-2)!.value
+  const { used, pair, discount } = splitNumbers(numbers.map((n) => n.value), percents, columns.includes('discount'))
+  let [quantity, unitPrice]: [number | null, number] = pair ?? [null, last]
   const rateFirst = columns.includes('rate') && columns.includes('qty') && columns.indexOf('rate') < columns.indexOf('qty')
-  let quantity: number | null = null, unitPrice: number | null = null, lineDiscount = 0, used = 2
-  const [a, b, c] = [numbers.at(-4), numbers.at(-3), numbers.at(-2)!]
-  if (a !== undefined && b !== undefined && !near(b * c, amount) && near(a * b - Math.abs(c), amount)) {
-    ;[quantity, unitPrice, lineDiscount, used] = [a, b, Math.abs(c), 4]
-  } else if (b !== undefined) {
-    ;[quantity, unitPrice, used] = [b, c, 3]
-  } else unitPrice = c
   if (rateFirst && quantity !== null) [quantity, unitPrice] = [unitPrice, quantity]
   // "1 lot 50,000" often leaves the rate empty.
-  if (quantity === null && unit && LOT.test(closestUnit(unit) ?? '') && c > 0) [quantity, unitPrice] = near(c, amount) ? [1, c] : [c, amount / c]
+  if (quantity === null && unit && LOT.test(closestUnit(unit) ?? '') && last > 0) [quantity, unitPrice] = near(last, amount) ? [1, last] : [last, amount / last]
 
-  // Numbers that were not needed belong to the description, for example "5 ltr" or "24".
-  let extra = numbers.length - used
-  while (extra > 0) {
-    if (toNumber(words[end].text) !== null) extra--
-    end++
+  // OCR tends to miss a digit that stands alone, such as a quantity of 3. The amount and the price still give it away.
+  let workedOut = false
+  if (quantity === null && !percents.length && columns.includes('qty') && !columns.includes('discount') && words.some((w) => w.confidence < 100)) {
+    const missing = Math.round(amount / last)
+    if (missing >= 1 && missing <= 9 && near(missing * last, amount)) [quantity, workedOut] = [missing, true]
   }
-  let left = words.slice(0, end)
+
+  // Everything left of the numbers that were used is the description, including numbers such as "5 ltr" or "70%".
+  const first = numbers[numbers.length - used].at
+  let left = words.slice(0, unitAt === first - 1 && unitAt >= 0 ? unitAt : first)
   if (left.length > 1 && /^\d{1,2}[.)]?$/.test(left[0].text)) left = left.slice(1)
   const itemCode = columns.includes('code') && left.length > 1 && /\d/.test(left[0].text) ? left[0].text : null
   if (itemCode) left = left.slice(1)
   const description = textOf(left).replace(/^[\s|.,:;-]+|[\s|,:;-]+$/g, '')
   if (!description) return null
-  return { po, itemCode, description, quantity, unit: unit && closestUnit(unit), unitPrice, lineDiscount, lineTotal: amount }
+  return { po, itemCode, description, quantity, unit: unit && closestUnit(unit), unitPrice, lineDiscount: discount, lineTotal: amount, workedOut }
 }
 
 export function parseInvoice(pages: PageWords[]): ReadInvoice {
@@ -275,19 +308,29 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   const headerAt = rows.findIndex((row) => isHeader(columnsOf(row)))
   const columns = headerAt >= 0 ? columnsOf(rows[headerAt]) : []
   const lines: ReadLine[] = []
+  const charges: Amount[] = [], taxes: Amount[] = []
+  const amountCells: Token[] = []
+  const workedOut: string[] = []
   let currentPO: string | null = null
   let tableEnd = headerAt >= 0 ? headerAt + 1 : 0
   for (let r = tableEnd; r < rows.length; r++) {
     const text = texts[r]
-    if (lines.length && SUMMARY.test(text)) break
     if (headerAt >= 0 && isHeader(columnsOf(rows[r]))) continue // the header repeats on the next page
     const line = readLine(rows[r], columns)
     // Without a table heading, only trust a row whose quantity × rate equals its amount.
     const proven = line && line.quantity !== null && Math.abs(line.quantity * line.unitPrice! - line.lineDiscount - line.lineTotal!) <= 1 && line.quantity > 0
+    if (line && proven && isChargeRow(line.description)) {
+      charges.push({ label: line.description, amount: line.lineTotal! })
+      tableEnd = r + 1
+      continue
+    }
+    if (lines.length && SUMMARY.test(text) && !(line && proven && !ONLY_A_LABEL.test(line.description))) break
     if (line && (headerAt >= 0 || proven)) {
-      const { po, ...rest } = line
+      const { po, workedOut: guessed, ...rest } = line
+      if (guessed) workedOut.push(`The quantity of "${line.description}" was not readable. The amount divided by the price gives ${line.quantity}`)
       lines.push({ poReference: po ?? currentPO, ...rest })
       mark(`Line ${lines.length}`, rows[r])
+      amountCells.push(rows[r].findLast((w) => toNumber(w.text) !== null)!)
       tableEnd = r + 1
     } else if (findPOs(text).length && (headerAt >= 0 || lines.length)) currentPO = findPOs(text)[0]
   }
@@ -298,8 +341,15 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     const values = row.slice(Math.max(0, from)).filter((w, i, all) => !w.text.endsWith('%') && all[i + 1]?.text !== '%').map((w) => toNumber(w.text)).filter((n) => n !== null)
     return values.at(-1) ?? null
   }
-  const charges: Amount[] = [], taxes: Amount[] = []
-  let subtotal: number | null = null, discount = 0, total: number | null = null
+  /** A real discount or charge ends its row, under the Amount column. "Delivery within 7 days" and "Insurance policy 4451" do not. */
+  const inAmountColumn = (row: Row): boolean => {
+    const cell = row.filter((w) => !/^(\W+|only|inr|rs\.?|cr|dr)$/i.test(w.text)).at(-1)
+    if (!cell || toNumber(cell.text) === null || toDate(textOf(row))) return false
+    const slack = pages[cell.page].width * 0.05
+    return !amountCells.length || (cell.x1 > Math.min(...amountCells.map((w) => w.x0)) - slack && cell.x0 < Math.max(...amountCells.map((w) => w.x1)) + slack)
+  }
+  const discounts: number[] = []
+  let subtotal: number | null = null, total: number | null = null
   for (let r = tableEnd; r < rows.length; r++) {
     // A remark such as "All prices include GST." can share the row with "Total". The label nearest the amount is the one that counts.
     const own = cells(rows[r], 3).findLast((c) => SUMMARY.test(textOf(c)))
@@ -307,17 +357,27 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     const m = text.match(SUMMARY)
     const amount = m && amountIn(rows[r])
     if (!m || amount === null) continue
-    const label = text.slice(m.index).replace(/\s+(?:rs\.?|inr|₹)?\s*[-(]?\d[\d,.]*\)?$/i, '').replace(/\b(rs\.?|inr)$/i, '').trim()
+    const label = text.slice(CHARGE.test(m[0]) ? 0 : m.index).replace(/\s+(?:rs\.?|inr|₹)?\s*[-(]?\d[\d,.]*\)?$/i, '').replace(/\b(rs\.?|inr)$/i, '').trim()
     if (/sub|goods/i.test(m[0])) subtotal = amount
     else if (/taxable|round/i.test(m[0])) continue // checked by adding up, so not needed here
-    else if (/discount/i.test(m[0])) discount += Math.abs(amount)
+    else if (DISCOUNT.test(m[0]) || /\btotal\s+(?!after|before|less|incl|net)(?:\w+\s+)?(?:discounts?|disc|rebates?)\b/i.test(text)) {
+      // "Amount after discount" is a running total, not a discount.
+      if (inAmountColumn(rows[r]) && !/\b(?:after|before)\s+(?:\w+\s+)?(?:discounts?|disc|rebates?)\b/i.test(text)) discounts.push(Math.abs(amount))
+    }
     else if (/gst|vat/i.test(m[0]) && !/\bamount\s*\(?incl/i.test(text)) taxes.push({ label, amount })
     else if (/total|payable|due|gst|vat/i.test(m[0])) { // "Amount incl. GST" is a total too
       total = amount
       boxes.splice(0, boxes.length, ...boxes.filter((b) => b.label !== 'Total'))
       mark('Total', rows[r].filter((w) => toNumber(w.text) === amount))
-    } else charges.push({ label, amount })
+    } else if (inAmountColumn(rows[r])) charges.push({ label, amount })
   }
+
+  // The same discount is often printed on the item and again in the totals. It is taken off once, if that is what makes the total add up.
+  const [onItems, all] = [sum(lines.map((l) => l.lineDiscount)), sum(discounts)]
+  const beforeDiscount = sum([...lines.map((l) => l.lineTotal ?? 0), ...charges.map((c) => c.amount)]), tax = sum(taxes.map((t) => t.amount))
+  const fits = (d: number) => total !== null && (near(beforeDiscount - d, total) || near(beforeDiscount - d + tax, total))
+  const repeated = fits(all) ? undefined : discounts.find((d) => fits(all - d) && [onItems, all - d, onItems + all - d].some((x) => near(d, x)))
+  const discount = sum([all, -(repeated ?? 0)])
 
   // PO numbers anywhere on the page. A line's own number wins, then the header.
   const poNumbers = [...new Set([...texts.flatMap(findPOs), ...lines.flatMap((l) => l.poReference ?? [])])]
@@ -334,6 +394,6 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   const foreign = texts.join(' ').match(/\b(USD|EUR|GBP|AED)\b/)
   return {
     invoiceNumber, invoiceDate, currency: foreign?.[0] ?? 'INR', vendorName, vendorGstin, poNumbers,
-    bankAccount, bankIfsc, lines, subtotal, discount, charges, taxes, total, pricesIncludeTax: taxWording(texts.join('\n')), unsure, boxes,
+    bankAccount, bankIfsc, lines, subtotal, discount, charges, taxes, total, pricesIncludeTax: taxWording(texts.join('\n')), workedOut, unsure, boxes,
   }
 }

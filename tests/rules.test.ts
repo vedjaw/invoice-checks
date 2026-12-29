@@ -34,3 +34,8 @@ test.each([
 ])('%s', async (_name, line, status) => {
   expect((await one({ lines: [line] })).r.status).toBe(status)
 })
+
+test('a different tax number: both are shown, so a person can compare them', async () => {
+  const { r } = await one({ vendorGstin: '20AAKCK4821M1Z5', lines: [laptops(2)] })
+  expect(r.reasons[0]).toContain('shows tax number 20AAKCK4821M1Z5. Our record says 29AAKCK4821M1Z5.')
+})

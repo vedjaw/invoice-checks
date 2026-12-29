@@ -23,6 +23,8 @@ Everything runs in the browser. There is no server.
 - **Database:** PostgreSQL running in the browser ([PGlite](https://pglite.dev)). 11 tables in `src/db/schema.ts`, sample data in `src/db/seed.ts`. Each visitor has their own copy, kept in their browser.
 - **AI is a fallback.** It is asked only about lines the rules cannot match. Its suggestion is used only if the model number, or the unit and price, agree. It uses free models through OpenRouter.
 - **Tax inside the prices:** the arithmetic decides. If the lines alone add up to the total, tax is inside them, so it is taken out before comparing with the PO. If no tax is shown and the price is then far below the PO, the invoice is held, because the vendor may have forgotten the tax.
+- **Discounts:** the price compared with the PO is always the one before any discount, so a discount cannot hide a price increase. Discounts can be on an item or on the whole invoice, in rupees or as a percentage. One that is printed in both places is taken off once.
+- **Extra charges** (freight, packing, surcharge, insurance and similar) count together against one limit: 5% of goods and at most ₹5,000.
 - **Bundled lines** ("IT equipment, 1 lot") always wait for a person. If the price equals everything still open on the PO, the page suggests that match.
 - **No key in the code.** This page is public, so each person connects their own OpenRouter account with the "AI helper" button. The key stays in their browser.
 - **Pace:** each step is shown for at least 0.45 seconds so people can follow. The times printed are the real ones.

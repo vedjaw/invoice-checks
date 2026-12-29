@@ -51,19 +51,27 @@ export interface ReadInvoice {
   bankIfsc: string | null
   lines: ReadLine[]
   subtotal: number | null
+  /** Taken off the whole invoice. Discounts already inside the item totals are left out. */
   discount: number
   charges: Amount[]
   taxes: Amount[]
   total: number | null
   /** What the invoice says about its prices: true for "incl. GST", false for "excl. GST", null when it says nothing. */
   pricesIncludeTax: boolean | null
+  /** Values that could not be read but follow from the others, in plain words. */
+  workedOut?: string[]
   unsure: string[] // key fields the OCR was not confident about
   boxes: Box[]
 }
 
 export type Method = 'PDF_TEXT' | 'OCR'
 
+/** Raise this when the reader learns something new. "Check again" then reads the file afresh instead of reusing the old text. */
+export const READER_VERSION = 2
+
 export interface Reading {
+  /** Missing on files read before versions were kept. */
+  version?: number
   invoice: ReadInvoice
   method: Method
   notes: string[] // what was done to the file, in plain words

@@ -3,7 +3,7 @@ import type { PGlite } from '@electric-sql/pglite'
 import { MAX_FILE_MB, RULES } from '../config'
 import type { Queryable } from '../db/db'
 import type { Progress } from '../read/reader'
-import { ReadFailed, type ReadInvoice, type Reading } from '../read/types'
+import { READER_VERSION, ReadFailed, type ReadInvoice, type Reading } from '../read/types'
 import { AiFailed, type Ai } from './ai'
 import { checkSuggestion, cleanNumber, evidenceFor, isBundle, matchByRules, REST_OF_PO, usesOf, type InvoiceLine, type Match, type POLine, type Use } from './matching'
 import * as r from './rules'
@@ -137,7 +137,7 @@ async function read(c: Context): Promise<StepResult> {
   c.lines = inv.lines.map((l, i) => ({
     line_no: i + 1, po_reference: l.poReference, item_code: l.itemCode, description: l.description, quantity: l.quantity,
     unit: l.unit, unit_price: l.unitPrice, line_discount: l.lineDiscount, line_total: l.lineTotal,
-    net_price: net(l.unitPrice), net_total: net(l.lineTotal),
+    net_price: net(l.unitPrice), net_total: net(l.lineTotal === null ? null : r.round2(l.lineTotal + l.lineDiscount)),
   }))
   await db.transaction(async (tx) => {
     await tx.query(
@@ -155,7 +155,7 @@ async function read(c: Context): Promise<StepResult> {
   const findings = r.checkReading(inv)
   return {
     summary: `${inv.invoiceNumber ?? 'No invoice number'}: ${plural(inv.lines.length, 'line')}, ${inv.total === null ? 'no total found' : money(inv.total)}`,
-    checks: [...(c.saved ? ['Used the text read earlier from this file'] : reading.notes), ...(findings.length ? [] : ['All key fields found'])],
+    checks: [...(c.saved ? ['Used the text read earlier from this file'] : reading.notes), ...(reading.invoice.workedOut ?? []), ...(findings.length ? [] : ['All key fields found'])],
     findings,
   }
 }
@@ -310,10 +310,12 @@ async function numbersChecked(c: Context): Promise<StepResult> {
   const billing = r.billedPerPOLine(c.matches)
   const quantities = r.checkQuantities(c.poLines, billing, used, (id) => printedAs(c, id))
   const totals = r.addUp(inv)
-  const findings = [...quantities, ...r.checkLines(c.matches, (l) => c.group.get(l.line_no) ?? ''), ...r.checkForgottenTax(inv, c.matches), ...r.checkTotals(inv, totals)]
+  const findings = [...quantities, ...r.checkLines(c.matches, (l) => c.group.get(l.line_no) ?? '', totals.discount), ...r.checkForgottenTax(inv, c.matches), ...r.checkTotals(inv, totals)]
   const failed = new Set(findings.map((f) => f.rule))
   const checks: string[] = []
-  if (c.matches.some((m) => m.poLine) && !failed.has('L5')) checks.push('Unit prices match the PO')
+  const discounts = r.add([totals.discount, ...c.lines.map((l) => (totals.included ? r.withoutTax(l.line_discount) : l.line_discount))])
+  if (c.matches.some((m) => m.poLine) && !failed.has('L5')) checks.push(discounts ? 'Unit prices match the PO, compared before discounts' : 'Unit prices match the PO')
+  if (discounts) checks.push(`Discounts of ${money(discounts)} are taken off once`)
   if (c.matches.some((m) => m.bundle)) checks.push('The bundle price equals the PO prices added up')
   if (billing.size && !quantities.length) checks.push('Quantities fit what was ordered, received and not yet billed')
   if (totals.charges && !failed.has('T1')) checks.push(`Charges of ${money(totals.charges)} are within the limit`)
@@ -521,7 +523,7 @@ export async function execute(deps: Deps, runId: number): Promise<void> {
     const row = rows[0]
     const c: Context = {
       deps, runId, invoiceId: row.invoice_id, file: { bytes: row.file_data, type: row.file_type, hash: row.file_hash }, corrections: row.corrections,
-      saved: row.extracted_data, findings: [], reading: null, vendor: null, lines: [], refs: [], poLines: [], matches: [], bundles: [], group: new Map(), stepStarted: 0,
+      saved: row.extracted_data?.version === READER_VERSION ? row.extracted_data : null, findings: [], reading: null, vendor: null, lines: [], refs: [], poLines: [], matches: [], bundles: [], group: new Map(), stepStarted: 0,
     }
     let stopped = false
     for (let i = 0; i < STEPS.length; i++) {

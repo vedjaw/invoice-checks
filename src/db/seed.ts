@@ -44,6 +44,8 @@ export const ORDERS: Order[] = [
   // Always add new POs at the end, because line numbers are given out in this order.
   { po: 'PO-2026-019', vendor: 'VEN-001', date: '2026-12-14', lines: [
     { item: 'Arvo Keyboard KB-1200', qty: 10, price: 1500 }, { item: 'Arvo Mouse MS-3100', qty: 10, price: 700 }, { item: 'Arvo Headset HS-5200', qty: 10, price: 2800 }] },
+  { po: 'PO-2026-020', vendor: 'VEN-001', date: '2026-12-15', lines: [
+    { item: 'Arvo Webcam WC-1080', qty: 10, price: 3000 }, { item: 'Arvo USB Hub UH-7000', qty: 20, price: 1200 }] },
 ]
 
 /** Invoices approved before today, so some POs already have part of their balance used. */

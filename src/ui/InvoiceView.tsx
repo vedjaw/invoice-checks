@@ -24,6 +24,7 @@ interface Line {
   unit: string | null
   unit_price: number | null
   net_unit_price: number | null
+  line_discount: number
   line_total: number | null
   matched_quantity: number | null
   po_line_id: string | null
@@ -44,7 +45,7 @@ async function loadInvoice(db: PGlite, id: number) {
     `SELECT r.run_id, r.started_at, r.decision, (SELECT json_agg(json_build_object('step', s.step, 'status', s.status, 'summary', s.summary, 'details', s.details, 'milliseconds', s.milliseconds) ORDER BY s.step) FROM run_steps s WHERE s.run_id = r.run_id) AS steps
      FROM runs r WHERE r.invoice_id = $1 ORDER BY r.run_id`, [id])).rows
   const lines = (await db.query<Line>(
-    `SELECT l.line_no, l.description, l.po_reference, l.quantity, l.unit_of_measure AS unit, l.unit_price, l.net_unit_price, l.line_total, m.matched_quantity, m.po_line_id, p.po_id, p.description AS po_description,
+    `SELECT l.line_no, l.description, l.po_reference, l.quantity, l.unit_of_measure AS unit, l.unit_price, l.net_unit_price, l.line_discount, l.line_total, m.matched_quantity, m.po_line_id, p.po_id, p.description AS po_description,
        p.unit_price AS po_price, m.match_method AS method, m.evidence, m.status AS match_status
      FROM invoice_line_items l LEFT JOIN invoice_line_po_matches m USING (invoice_line_id) LEFT JOIN po_line_items p USING (po_line_id) WHERE l.invoice_id = $1 ORDER BY l.line_no, m.match_id`, [id])).rows // a confirmed bundle has one row for each PO line it covers
   const pos = [...new Set(lines.flatMap((l) => l.po_id ?? []))]
@@ -362,7 +363,7 @@ function Lines({ lines }: { lines: Line[] }) {
                 <td className="num">{l.quantity ?? '–'} {l.unit}</td>
                 <td className="num">{l.unit_price === null ? '–' : money(l.unit_price)}{l.net_unit_price !== null && l.net_unit_price !== l.unit_price && <small>{money(l.net_unit_price)} before tax</small>}</td>
                 <td className="num">{l.po_price === null ? '–' : money(l.po_price)}</td>
-                <td className="num">{l.line_total === null ? '–' : money(l.line_total)}</td>
+                <td className="num">{l.line_total === null ? '–' : money(l.line_total)}{l.line_discount > 0 && <small>{money(l.line_discount)} off</small>}</td>
                 <td>{l.match_status === null ? <span className="muted">None</span> : <Allocation status={l.match_status} />}</td>
               </tr>
               )
@@ -418,7 +419,7 @@ function Totals({ reading, calculated }: { reading: Reading; calculated: number 
   const sums = addUp(invoice)
   const before = sums.included ? ', before tax' : ''
   const rows: [string, string, boolean?][] = [
-    [`Goods${before}`, money(sums.goods)],
+    [`Goods${invoice.lines.some((l) => l.lineDiscount) ? ', after item discounts' : ''}${before}`, money(sums.goods)],
     ...(sums.discount ? [[`Discount${before}`, `−${money(sums.discount)}`] as [string, string]] : []),
     ...(sums.included
       ? [...(sums.charges ? [[`Charges${before}`, money(sums.charges)] as [string, string]] : []), ['Tax inside the prices', money(sums.tax)] as [string, string]]

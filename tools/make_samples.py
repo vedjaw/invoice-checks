@@ -42,14 +42,16 @@ def money(value: float) -> str:
     return sign + ",".join([*groups, tail]) + "." + paise
 
 
-def totals(lines, discount=0, freight=0, same_state=False):
+def totals(lines, discount=0, freight=0, same_state=False, surcharge=0, discount_label="Less: Discount"):
     goods = sum(q * p for *_, q, _u, p in lines)
-    taxable = goods - discount + freight
+    taxable = goods - discount + freight + surcharge
     rows = [("Subtotal", goods)]
     if discount:
-        rows.append(("Less: Discount", -discount))
+        rows.append((discount_label, -discount))
     if freight:
         rows.append(("Freight", freight))
+    if surcharge:
+        rows.append(("Fuel surcharge", surcharge))
     if discount or freight:
         rows.append(("Taxable value", taxable))
     if same_state:
@@ -93,8 +95,8 @@ class Page:
 
 # ---------------------------------------------------------------- one layout per vendor
 
-def kaveri(number, date, po, lines, discount=0, freight=0):
-    """Modern: coloured header band, one PO in the header."""
+def kaveri(number, date, po, lines, discount=0, freight=0, percents=None, surcharge=0, discount_label="Less: Discount"):
+    """Modern: coloured header band, one PO in the header. `percents` adds a column with a discount for each item."""
     teal = colors.HexColor("#0f5c5c")
     p = Page("Arial", f"Invoice {number}")
     y = H - 24 * mm
@@ -106,14 +108,20 @@ def kaveri(number, date, po, lines, discount=0, freight=0):
     p.c.setFillColor(teal)
     p.c.rect(L, y - 6, R - L, 20, fill=1, stroke=0)
     cols = [(L + 5, "#", "left"), (L + 24, "Description", "left"), (L + 300, "Qty", "right"), (L + 336, "Unit", "right"), (L + 410, "Rate (INR)", "right"), (R - 5, "Amount (INR)", "right")]
+    if percents:
+        cols = [*cols[:2], (L + 250, "Qty", "right"), (L + 286, "Unit", "right"), (L + 354, "Rate (INR)", "right"), (L + 402, "Disc %", "right"), cols[-1]]
     for x, label, align in cols:
         p.text(x, y, label, 9, True, align, colors.white)
     for i, (_po, _code, item, q, unit, price) in enumerate(lines, 1):
         y -= 22
-        for (x, _l, align), value in zip(cols, [str(i), item, str(q), unit, money(price), money(q * price)]):
+        values = [str(i), item, str(q), unit, money(price), money(q * price)]
+        if percents:
+            values[5:] = [f"{percents[i - 1]}%", money(q * price * (100 - percents[i - 1]) / 100)]
+        for (x, _l, align), value in zip(cols, values):
             p.text(x, y, value, 9.5, align=align)
         p.rule(y - 7, color=colors.lightgrey)
-    rows, total = totals(lines, discount, freight, same_state=True)
+    after = [(*line[:-1], line[-1] * (100 - pct) / 100) for line, pct in zip(lines, percents or [0] * len(lines))]
+    rows, total = totals(after, discount, freight, same_state=True, surcharge=surcharge, discount_label=discount_label)
     y -= 26
     for label, amount in rows:
         p.text(L + 330, y, label, 9.5)
@@ -377,10 +385,11 @@ def main():
         ("PO-2026-016", "", "Access Point AP-6100", 8, "pcs", 9200),
         ("PO-2026-071", "", "Cat6 Cable Box CB-6305", 10, "box", 6800)], 1500), 3))
 
+    # Below about 200 dpi, the small print in this layout is sometimes misread.
     split = lambda number, date, quantity: kaveri(number, date, "PO-2026-002", [(None, "", LAPTOP, quantity, "pcs", 50000)])
     first = split("KTS-1051", "14 Dec 2026", 4)
     save("04a-split-first.pdf", first)
-    jpg("04b-split-second.jpg", render(split("KTS-1052", "19 Dec 2026", 3), 170), 88)
+    jpg("04b-split-second.jpg", render(split("KTS-1052", "19 Dec 2026", 3), 210), 88)
     jpg("04c-split-third-photo.jpg", photo(split("KTS-1053", "24 Dec 2026", 3), 5, [(0.09, 0.05), (0.90, 0.035), (0.95, 0.95), (0.05, 0.965)]))
     save("05-over-billed.pdf", split("KTS-1054", "28 Dec 2026", 2))
     jpg("06-duplicate-photo.jpg", photo(first, 8, [(0.06, 0.035), (0.92, 0.06), (0.94, 0.965), (0.09, 0.95)]))
@@ -398,6 +407,11 @@ def main():
     jpg("10-tax-included.jpg", render(aravalli("ASP-3325", "27 Dec 2026", [(None, "", "First Aid Kit, Wall Mounted", 8, "pcs", 2183)], "PO-2026-012", True), 170), 88)
 
     save("11-bundled-line.pdf", kaveri("KTS-1060", "28 Dec 2026", "PO-2026-019", [(None, "", "IT equipment for new joiners", 1, "lot", 50000)]))
+    save("12-discounts.pdf", kaveri("KTS-1061", "28 Dec 2026", "PO-2026-020", [
+        (None, "", "Arvo Webcam WC-1080", 10, "pcs", 3000), (None, "", "Arvo USB Hub UH-7000", 20, "pcs", 1200)], 1800, 1000, [10, 5], 500))
+    # The PO price is 7,500. The discount brings the total back to what 4 cost on the PO.
+    jpg("13-discount-hides-price.jpg", render(kaveri("KTS-1062", "29 Dec 2026", "PO-2026-004", [
+        (None, "", "Arvo Docking Station D310", 4, "pcs", 8250)], 3000, discount_label="Special discount"), 210), 88)
     for f in sorted(OUT.iterdir()):
         print(f"{f.stat().st_size / 1024:7.0f} KB  {f.name}")
 

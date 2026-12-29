@@ -13,6 +13,15 @@ test('numbers, dates, PO numbers and tax numbers as printed or misread', () => {
   expect(toGstin('123')).toBeNull()
 })
 
+test('a lone digit that OCR missed is worked out, but only on a picture and only when it fits', () => {
+  const table = (amount: string) => page([[[0, 'Item'], [300, 'Qty'], [400, 'Rate'], [480, 'Amount']], [[0, 'Desk Lamp'], [400, '950.00'], [480, amount]]])
+  const picture = (amount: string) => table(amount).map((p) => ({ ...p, words: p.words.map((w) => ({ ...w, confidence: 90 })) }))
+  const quantity = (pages: ReturnType<typeof table>) => parseInvoice(pages).lines[0].quantity
+  expect(quantity(picture('2,850.00'))).toBe(3)
+  expect(parseInvoice(picture('2,850.00')).workedOut).toHaveLength(1)
+  expect([quantity(table('2,850.00')), quantity(picture('2,800.00')), quantity(picture('11,400.00'))]).toEqual([null, null, null])
+})
+
 test('reads a layout it has never seen, with no table heading', () => {
   const inv = parseInvoice(page([
     [[0, 'Some Traders']], [[0, 'Inv No: ST/99'], [300, 'Date: 5 Dec 2026']], [[0, 'PO-2026-010']],

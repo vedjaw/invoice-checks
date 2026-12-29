@@ -2,7 +2,7 @@ import type { PGlite } from '@electric-sql/pglite'
 import { openDatabase, resetDatabase } from '../src/db/db'
 import type { Ai } from '../src/engine/ai'
 import { checkAgain, execute, receive, type Corrections, type Decision, type Deps } from '../src/engine/pipeline'
-import type { ReadInvoice, ReadLine } from '../src/read/types'
+import { READER_VERSION, type ReadInvoice, type ReadLine } from '../src/read/types'
 import { nodePlatform, sample } from './platform'
 import { readFile } from '../src/read/reader'
 
@@ -65,7 +65,7 @@ export function reading(over: Omit<Partial<ReadInvoice>, 'lines'> & { lines: (Pa
 /** Upload typed-in readings: the "file" is a few bytes that look like a PDF, and the reader returns whatever is queued. */
 export async function typedWorld(ai?: Ai | null) {
   const queue: ReadInvoice[] = []
-  const w = await world({ ai, read: async () => ({ invoice: queue.shift()!, method: 'PDF_TEXT', notes: ['Typed in'], corners: [null] }) })
+  const w = await world({ ai, read: async () => ({ version: READER_VERSION, invoice: queue.shift()!, method: 'PDF_TEXT', notes: ['Typed in'], corners: [null] }) })
   let n = 0
-  return { ...w, send: (inv: ReadInvoice) => (queue.push(inv), w.upload(`typed-${++n}.pdf`, new TextEncoder().encode(`%PDF typed ${n}`))) }
+  return { ...w, queue, send: (inv: ReadInvoice) => (queue.push(inv), w.upload(`typed-${++n}.pdf`, new TextEncoder().encode(`%PDF typed ${n}`))) }
 }

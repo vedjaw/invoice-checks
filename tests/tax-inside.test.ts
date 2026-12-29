@@ -29,7 +29,7 @@ test.each<[string, Case, string]>([
   ['the vendor forgot the tax', { lines: [laptops(50000)], taxes: [], total: 100000 }, 'Tax may be missing'],
   ['prices exclude tax and none is shown', { lines: [laptops(50000)], taxes: [], total: 100000, pricesIncludeTax: false }, 'Tax does not match the expected rate'],
   ['tax shown as zero', { lines: [laptops(59000)], taxes: GST(0), total: 118000 }, 'Tax does not match the expected rate'],
-  ['the tax shown fits neither reading', { lines: [laptops(59000)], taxes: GST(5000), total: 118000 }, 'Tax does not match the expected rate'],
+  ['the tax shown fits neither reading', { lines: [laptops(59000)], taxes: GST(5000), total: 118000 }, 'The total does not add up'],
   ['price above the PO even without tax', { lines: [laptops(61000)], taxes: GST(18610.17), total: 122000 }, 'Price is above the PO'],
 ])('held: %s', async (_name, over, headline) => {
   const r = await (await typedWorld()).send(reading(over))

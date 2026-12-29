@@ -58,7 +58,7 @@ export function findVendor(name: string | null, gstin: string | null, vendors: V
   const byName = name && vendors.find((v) => cleanNumber(v.legal_name) === cleanNumber(name))
   if (byName && !gstin) return { vendor: byName, how: 'name, because the tax number was not readable' }
   if (byName) {
-    return { vendor: byName, how: 'name', finding: { rule: 'V3', result: 'HOLD', headline: 'Vendor tax number does not match', detail: `The name matches ${byName.legal_name}, but the GSTIN on the invoice is different from our record.`, next: "Check the vendor's tax registration" } }
+    return { vendor: byName, how: 'name', finding: { rule: 'V3', result: 'HOLD', headline: 'Vendor tax number does not match', detail: `The name matches ${byName.legal_name}, but the invoice shows tax number ${gstin}. Our record says ${byName.gstin}.`, next: "Check the vendor's tax registration" } }
   }
   return { vendor: null, how: '', finding: { rule: 'V1', result: 'HOLD', headline: 'Vendor not found', detail: `${name ?? 'The vendor on this invoice'} is not on the approved vendor list.`, next: 'Check whether this vendor should be onboarded' } }
 }
@@ -129,8 +129,11 @@ export function checkPO(printed: string, id: string, po: PurchaseOrder | undefin
 
 // ---------------------------------------------------------------- lines and quantities
 
-/** Arithmetic, unit and price on each line. `poOf` gives the PO each line counts towards. */
-export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string): Finding[] {
+/**
+ * Arithmetic, unit and price on each line. `poOf` gives the PO each line counts towards.
+ * The price compared is always the one before any discount, so a discount can never hide a price increase.
+ */
+export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string, discount = 0): Finding[] {
   const found: Finding[] = []
   let small = 0
   for (const { line, poLine } of matches) {
@@ -155,7 +158,7 @@ export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string
     const billed = money(price) + (price === line.unit_price ? '' : ' before tax')
     const over = round2((price - poLine.unit_price) * line.quantity)
     if (price - poLine.unit_price > (poLine.unit_price * RULES.pricePct) / 100 + 1e-9) {
-      found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is above the PO', detail: `${name} is billed at ${billed}. The PO price is ${money(poLine.unit_price)}.`, next: 'Ask the vendor to bill at the PO price', amount: over })
+      found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is above the PO', detail: `${name} is billed at ${billed}. The PO price is ${money(poLine.unit_price)}.${discount || line.line_discount ? ' The discount does not change this, because prices are compared before discounts.' : ''}`, next: 'Ask the vendor to bill at the PO price', amount: over })
     } else if (over > 0) small = round2(small + over)
     else if (over < 0) found.push({ ...at, rule: 'L5', result: 'NOTE', headline: 'Price is below the PO', detail: `${name} is billed at ${billed}, below the PO price of ${money(poLine.unit_price)}.` })
   }
@@ -288,8 +291,12 @@ export function checkTotals(inv: ReadInvoice, t: Totals): Finding[] {
   const limit = Math.min((t.goods * RULES.chargesPct) / 100, RULES.chargesCap)
   if (t.charges > limit) found.push({ rule: 'T1', result: 'HOLD', headline: 'Freight and other charges are high', detail: `Charges are ${money(t.charges)}. The limit is ${money(round2(limit))}.`, next: 'Confirm the charges with the buyer', amount: t.charges })
   const tax = round2(((t.goods - t.discount + t.charges) * RULES.gstPct) / 100)
-  if (!near(tax, t.tax)) found.push({ rule: 'T2', result: 'HOLD', headline: 'Tax does not match the expected rate', detail: `At ${RULES.gstPct}% the tax should be ${money(tax)}. The invoice shows ${money(t.tax)}.`, next: 'Ask the vendor to check the tax', amount: Math.abs(tax - t.tax) })
-  if (inv.total !== null && !near(t.calculated, inv.total)) found.push({ rule: 'T3', result: 'HOLD', headline: 'The total does not add up', detail: `The parts come to ${money(t.calculated)}, but the invoice says ${money(inv.total)}.`, next: 'Ask the vendor for a corrected invoice', amount: Math.abs(t.calculated - inv.total) })
+  const wrong: Finding[] = []
+  if (!near(tax, t.tax)) wrong.push({ rule: 'T2', result: 'HOLD', headline: 'Tax does not match the expected rate', detail: `At ${RULES.gstPct}% the tax should be ${money(tax)}. The invoice shows ${money(t.tax)}.`, next: 'Ask the vendor to check the tax', amount: Math.abs(tax - t.tax) })
+  if (inv.total !== null && !near(t.calculated, inv.total)) wrong.push({ rule: 'T3', result: 'HOLD', headline: 'The total does not add up', detail: `The parts come to ${money(t.calculated)}, but the invoice says ${money(inv.total)}.`, next: 'Ask the vendor for a corrected invoice', amount: Math.abs(t.calculated - inv.total) })
+  // A row that could not be read breaks both checks. Unless the right tax would fix the total, the tax is not the real problem.
+  const taxExplainsIt = inv.total !== null && near(t.goods - t.discount + t.charges + tax, inv.total)
+  found.push(...(taxExplainsIt ? wrong : wrong.reverse()))
   if (inv.currency !== 'INR') found.push({ rule: 'T4', result: 'HOLD', headline: 'Currency differs from the PO', detail: `The invoice is in ${inv.currency}, but the PO is in INR.`, next: 'Check with the vendor' })
   return found
 }

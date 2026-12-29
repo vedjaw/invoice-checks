@@ -26,7 +26,7 @@ export interface InvoiceLine {
   unit_price: number | null
   line_discount: number
   line_total: number | null
-  /** The price and total without tax, which is how POs are priced. The same as above unless the invoice prices include tax. */
+  /** The price and total without tax and before discounts, which is how POs are priced. */
   net_price: number | null
   net_total: number | null
 }

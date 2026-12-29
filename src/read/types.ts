@@ -55,6 +55,8 @@ export interface ReadInvoice {
   charges: Amount[]
   taxes: Amount[]
   total: number | null
+  /** What the invoice says about its prices: true for "incl. GST", false for "excl. GST", null when it says nothing. */
+  pricesIncludeTax: boolean | null
   unsure: string[] // key fields the OCR was not confident about
   boxes: Box[]
 }

@@ -7,6 +7,8 @@ interface Token extends Word {
 }
 type Row = Token[]
 
+/** One price for several items. Only an exact word counts, because "pot" and "lot" are one letter apart. */
+const LOT = /^(lots?|ls|lumpsum|jobs?)$/
 const UNITS = ['pcs', 'pc', 'nos', 'no', 'ea', 'each', 'unit', 'units', 'kg', 'box', 'boxes', 'pack', 'packs', 'pair', 'pairs', 'can', 'cans', 'set', 'sets', 'ltr', 'mtr', 'roll', 'rolls']
 
 // ---------------------------------------------------------------- small readers
@@ -53,10 +55,20 @@ export function toGstin(token: string): string | null {
   return /^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]$/.test(fixed) ? fixed : null
 }
 
+const TAX_WORD = String.raw`(?:all\s+)?(?:applicable\s+)?(?:\d+\s?%\s+)?(?:[cis]?gst|tax(?:es)?|vat)\b`
+const INCLUDED = new RegExp(String.raw`(?<!\bnot\s)\bincl(?:\.|ude[sd]?|uding|usive)?\s*(?:of\s+)?${TAX_WORD}|\b(?:gst|tax(?:es)?)\s+(?:is\s+|are\s+)?included\b`, 'i')
+const EXCLUDED = new RegExp(String.raw`\b(?:excl(?:\.|ude[sd]?|uding|usive)?|not\s+incl(?:ude[sd]?|uding|usive)?)\s*(?:of\s+)?${TAX_WORD}|\b(?:gst|tax(?:es)?)\s+(?:is\s+|are\s+)?(?:extra|additional|not\s+included)\b`, 'i')
+
+/** Does the invoice say its prices include tax? Null when it says nothing, or says both. */
+export function taxWording(text: string): boolean | null {
+  const included = INCLUDED.test(text)
+  return included === EXCLUDED.test(text) ? null : included
+}
+
 function closestUnit(text: string): string | null {
   const t = text.toLowerCase().replace(/[^a-z]/g, '')
   if (!t) return null
-  if (UNITS.includes(t)) return t
+  if (UNITS.includes(t) || LOT.test(t)) return t
   // One wrong letter is common in OCR, for example "pes" for "pcs".
   return UNITS.find((u) => u.length >= 3 && u.length === t.length && [...u].filter((c, i) => c !== t[i]).length === 1) ?? null
 }
@@ -177,6 +189,8 @@ function readLine(row: Row, columns: Column[]): (Omit<ReadLine, 'poReference'> &
     ;[quantity, unitPrice, used] = [b, c, 3]
   } else unitPrice = c
   if (rateFirst && quantity !== null) [quantity, unitPrice] = [unitPrice, quantity]
+  // "1 lot 50,000" often leaves the rate empty.
+  if (quantity === null && unit && LOT.test(closestUnit(unit) ?? '') && c > 0) [quantity, unitPrice] = near(c, amount) ? [1, c] : [c, amount / c]
 
   // Numbers that were not needed belong to the description, for example "5 ltr" or "24".
   let extra = numbers.length - used
@@ -287,15 +301,18 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   const charges: Amount[] = [], taxes: Amount[] = []
   let subtotal: number | null = null, discount = 0, total: number | null = null
   for (let r = tableEnd; r < rows.length; r++) {
-    const m = texts[r].match(SUMMARY)
+    // A remark such as "All prices include GST." can share the row with "Total". The label nearest the amount is the one that counts.
+    const own = cells(rows[r], 3).findLast((c) => SUMMARY.test(textOf(c)))
+    const text = own ? textOf(rows[r].slice(rows[r].indexOf(own[0]))) : texts[r]
+    const m = text.match(SUMMARY)
     const amount = m && amountIn(rows[r])
     if (!m || amount === null) continue
-    const label = texts[r].slice(m.index).replace(/\s+(?:rs\.?|inr|₹)?\s*[-(]?\d[\d,.]*\)?$/i, '').replace(/\b(rs\.?|inr)$/i, '').trim()
+    const label = text.slice(m.index).replace(/\s+(?:rs\.?|inr|₹)?\s*[-(]?\d[\d,.]*\)?$/i, '').replace(/\b(rs\.?|inr)$/i, '').trim()
     if (/sub|goods/i.test(m[0])) subtotal = amount
     else if (/taxable|round/i.test(m[0])) continue // checked by adding up, so not needed here
     else if (/discount/i.test(m[0])) discount += Math.abs(amount)
-    else if (/gst|vat/i.test(m[0])) taxes.push({ label, amount })
-    else if (/total|payable|due/i.test(m[0])) {
+    else if (/gst|vat/i.test(m[0]) && !/\bamount\s*\(?incl/i.test(text)) taxes.push({ label, amount })
+    else if (/total|payable|due|gst|vat/i.test(m[0])) { // "Amount incl. GST" is a total too
       total = amount
       boxes.splice(0, boxes.length, ...boxes.filter((b) => b.label !== 'Total'))
       mark('Total', rows[r].filter((w) => toNumber(w.text) === amount))
@@ -317,6 +334,6 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   const foreign = texts.join(' ').match(/\b(USD|EUR|GBP|AED)\b/)
   return {
     invoiceNumber, invoiceDate, currency: foreign?.[0] ?? 'INR', vendorName, vendorGstin, poNumbers,
-    bankAccount, bankIfsc, lines, subtotal, discount, charges, taxes, total, unsure, boxes,
+    bankAccount, bankIfsc, lines, subtotal, discount, charges, taxes, total, pricesIncludeTax: taxWording(texts.join('\n')), unsure, boxes,
   }
 }

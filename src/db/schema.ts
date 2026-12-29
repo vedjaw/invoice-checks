@@ -47,6 +47,7 @@ CREATE TABLE invoices (
   tax_total numeric(14,2),
   invoice_total numeric(14,2),
   calculated_total numeric(14,2),
+  prices_include_tax boolean NOT NULL DEFAULT false,
   approved_amount numeric(14,2) NOT NULL DEFAULT 0,
   status text NOT NULL DEFAULT 'PROCESSING'
     CHECK (status IN ('PROCESSING','APPROVED','PARTIALLY_APPROVED','ON_HOLD','REJECTED')),
@@ -74,7 +75,8 @@ CREATE TABLE invoice_line_items (
   unit_of_measure text,
   unit_price numeric(14,2),
   line_discount numeric(14,2) NOT NULL DEFAULT 0,
-  line_total numeric(14,2)
+  line_total numeric(14,2),
+  net_unit_price numeric(14,2) -- without tax, which is what gets compared with the PO
 );
 -- The allocation table: which invoice line uses up which PO line, and how much of it.
 CREATE TABLE invoice_line_po_matches (
@@ -133,3 +135,9 @@ export const TABLES = [
   'invoice_line_po_matches', 'runs', 'run_steps', 'exceptions', 'audit_logs',
 ] as const
 export type TableName = (typeof TABLES)[number]
+
+/** For databases created before these columns existed. Uploads already in the browser are kept. */
+export const UPGRADE = `
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS prices_include_tax boolean NOT NULL DEFAULT false;
+ALTER TABLE invoice_line_items ADD COLUMN IF NOT EXISTS net_unit_price numeric(14,2);
+`

@@ -45,7 +45,7 @@ export function openRouter(key: string, send: typeof fetch = (...a) => fetch(...
     async suggest(items) {
       const question = items.map(({ line, candidates }, i) => ({
         line: i + 1,
-        text: line.description, unit: line.unit, unit_price: line.unit_price,
+        text: line.description, unit: line.unit, unit_price: line.net_price,
         candidates: candidates.map((c) => ({ po_line_id: c.po_line_id, text: c.description, unit: c.unit_of_measure, unit_price: c.unit_price })),
       }))
       let response: Response

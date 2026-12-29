@@ -58,7 +58,7 @@ export function reading(over: Omit<Partial<ReadInvoice>, 'lines'> & { lines: (Pa
   return {
     invoiceNumber: 'KTS-2000', invoiceDate: '2026-12-20', currency: 'INR', vendorName: 'Kaveri Tek Supplies Pvt Ltd', vendorGstin: '29AAKCK4821M1Z5',
     poNumbers: ['PO-2026-002'], bankAccount: '000111222333', bankIfsc: 'TEST0000001', subtotal: null, discount: 0, charges: [],
-    taxes: [{ label: 'IGST 18%', amount: tax }], total: Math.round((taxable + tax) * 100) / 100, unsure: [], boxes: [], ...over, lines,
+    taxes: [{ label: 'IGST 18%', amount: tax }], total: Math.round((taxable + tax) * 100) / 100, pricesIncludeTax: null, unsure: [], boxes: [], ...over, lines,
   }
 }
 

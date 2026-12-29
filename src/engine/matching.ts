@@ -26,6 +26,9 @@ export interface InvoiceLine {
   unit_price: number | null
   line_discount: number
   line_total: number | null
+  /** The price and total without tax, which is how POs are priced. The same as above unless the invoice prices include tax. */
+  net_price: number | null
+  net_total: number | null
 }
 
 export type MatchMethod = 'ITEM_CODE' | 'SAME_WORDS' | 'MODEL_NUMBER' | 'AI' | 'MANUAL'
@@ -34,12 +37,24 @@ export interface Match {
   poLine: POLine | null
   method: MatchMethod | null
   evidence: string
+  /** Set when a person confirmed that one invoice line covers several PO lines. `poLine` is then empty. */
+  bundle?: Use[]
 }
+/** How much of a PO line an invoice line uses up. */
+export interface Use {
+  poLine: POLine
+  quantity: number
+}
+export const usesOf = (m: Match): Use[] => m.bundle ?? (m.poLine ? [{ poLine: m.poLine, quantity: m.line.quantity ?? 0 }] : [])
+
+/** Stored instead of a PO line when a person confirms a bundle. */
+export const REST_OF_PO = 'REST_OF_PO'
 
 const SHORT_FORMS: Record<string, string> = { nb: 'notebook', mon: 'monitor', kb: 'keyboard', in: 'inch', inches: 'inch', w: 'with', blk: 'black', wht: 'white', ltr: 'l', litre: 'l', litres: 'l' }
 const UNIT_NAMES: Record<string, string> = {
   pc: 'pcs', piece: 'pcs', pieces: 'pcs', nos: 'pcs', no: 'pcs', ea: 'pcs', each: 'pcs', unit: 'pcs', units: 'pcs',
   kgs: 'kg', boxes: 'box', packs: 'pack', pairs: 'pair', cans: 'can', sets: 'set', rolls: 'roll',
+  lots: 'lot', ls: 'lot', lumpsum: 'lot', job: 'lot', jobs: 'lot',
 }
 
 /** KTS-0987 and "kts 0987" both become KTS0987. */
@@ -54,6 +69,12 @@ export function cleanText(text: string): string {
 export function cleanUnit(unit: string | null): string | null {
   const key = unit?.toLowerCase().replace(/[ .]/g, '')
   return key ? (UNIT_NAMES[key] ?? key) : null
+}
+
+/** "IT equipment, 1 lot": one price for several items, so there is no single PO line to compare it with. */
+export function isBundle(line: InvoiceLine): boolean {
+  if (cleanUnit(line.unit) === 'lot') return true
+  return (line.quantity ?? 1) <= 1 && /\b(?:1|one)\s+lot\b|\blump\s?sum\b|\bas per (?:the |your )?(?:p\.?\s?o\b|purchase order|order)/i.test(line.description)
 }
 
 /** Things like A5420, P2422H or OC-210. Sizes such as 24-inch are not model numbers. */
@@ -85,8 +106,8 @@ export function evidenceFor(line: InvoiceLine, p: POLine): string | null {
     const shared = sharedModel(p.description, line.description)
     return shared ? `same model number ${shared}` : null
   }
-  if (line.unit_price === null || cleanUnit(line.unit) !== cleanUnit(p.unit_of_measure)) return null
-  return Math.abs(line.unit_price - p.unit_price) <= (p.unit_price * RULES.pricePct) / 100 ? 'same unit and matching price' : null
+  if (line.net_price === null || cleanUnit(line.unit) !== cleanUnit(p.unit_of_measure)) return null
+  return Math.abs(line.net_price - p.unit_price) <= (p.unit_price * RULES.pricePct) / 100 ? 'same unit and matching price' : null
 }
 
 /** The AI only suggests. Exactly one PO line must fit the evidence, and it must be the one the AI picked. */

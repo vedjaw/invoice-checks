@@ -228,14 +228,14 @@ def satluj(number, date, po, lines, bank):
     return p.done()
 
 
-def aravalli(number, date, lines):
-    """Labels sit above their values, and there is no PO number anywhere."""
+def aravalli(number, date, lines, po=None, tax_inside=False):
+    """Labels sit above their values. The PO number can be left out, and prices can already include tax."""
     p = Page("Trebuchet MS", f"Invoice {number}")
     y = H - 26 * mm
     p.text(L, y, "Aravalli Safety Products Pvt Ltd", 17, True, color=colors.HexColor("#7a2f12"))
     p.block(L, y - 17, ["21 Dummy Estate, Jaipur, Rajasthan", "GSTIN: 08AARCA2093L1Z7"], 10)
     y -= 66
-    for x, label, value in [(L, "Invoice Number", number), (L + 170, "Invoice Date", date), (L + 330, "Place of Supply", "Karnataka")]:
+    for x, label, value in [(L, "Invoice Number", number), (L + 170, "Invoice Date", date), (L + 330, "PO Number" if po else "Place of Supply", po or "Karnataka")]:
         p.text(x, y, label, 9, color=colors.HexColor("#555555"))
         p.text(x, y - 15, value, 11.5, True)
     p.rule(y - 26)
@@ -250,6 +250,8 @@ def aravalli(number, date, lines):
             p.text(x, y, value, 10.5, align=align)
     p.rule(y - 9)
     rows, total = totals(lines)
+    if tax_inside:
+        rows, total = [], sum(q * price for *_, q, _u, price in lines)
     y -= 12
     for label, amount in rows:
         y -= 18
@@ -257,6 +259,11 @@ def aravalli(number, date, lines):
         p.text(R, y, money(amount), 10.5, align="right")
     p.text(L + 290, y - 24, "Total Amount", 12, True)
     p.text(R, y - 24, money(total), 12, True, "right")
+    if tax_inside:
+        p.text(L + 290, y - 42, "Includes GST 18%", 10.5)
+        p.text(R, y - 42, money(total - total / 1.18), 10.5, align="right")
+        p.text(L, y - 24, "All prices include GST.", 10.5)
+        y -= 24
     p.block(L, y - 62, ["*Bank", "Account No: 000222444666", "IFSC: TEST0000004"], 10.5, 14)
     return p.done()
 
@@ -388,6 +395,9 @@ def main():
 
     save("09-different-wording.pdf", malabar("MFW-0318", "27.12.2026", "PO-2026-013", [
         (None, "", "Lemon surface wash for tiles, 5 ltr", 24, "can", 620), (None, "", "Herbal soap refill for washrooms, 5 ltr", 20, "can", 540)]))
+    jpg("10-tax-included.jpg", render(aravalli("ASP-3325", "27 Dec 2026", [(None, "", "First Aid Kit, Wall Mounted", 8, "pcs", 2183)], "PO-2026-012", True), 170), 88)
+
+    save("11-bundled-line.pdf", kaveri("KTS-1060", "28 Dec 2026", "PO-2026-019", [(None, "", "IT equipment for new joiners", 1, "lot", 50000)]))
     for f in sorted(OUT.iterdir()):
         print(f"{f.stat().st_size / 1024:7.0f} KB  {f.name}")
 

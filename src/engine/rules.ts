@@ -1,7 +1,7 @@
 /** Every check, as plain functions: values in, findings out. No AI and no database. */
 import { RULES } from '../config'
 import type { ReadInvoice } from '../read/types'
-import { cleanNumber, cleanUnit, type InvoiceLine, type Match, type POLine } from './matching'
+import { cleanNumber, cleanUnit, usesOf, type InvoiceLine, type Match, type POLine, type Use } from './matching'
 
 export type Result = 'HOLD' | 'REJECT' | 'NOTE'
 export interface Finding {
@@ -151,11 +151,13 @@ export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string
     if (line.unit && cleanUnit(line.unit) !== cleanUnit(poLine.unit_of_measure)) {
       found.push({ ...at, rule: 'L3', result: 'HOLD', headline: 'Units do not match', detail: `${name} is billed per ${line.unit}, but the PO is per ${poLine.unit_of_measure}.`, next: 'Confirm the pack size with the vendor' })
     }
-    const over = round2((line.unit_price - poLine.unit_price) * line.quantity)
-    if (line.unit_price - poLine.unit_price > (poLine.unit_price * RULES.pricePct) / 100 + 1e-9) {
-      found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is above the PO', detail: `${name} is billed at ${money(line.unit_price)}. The PO price is ${money(poLine.unit_price)}.`, next: 'Ask the vendor to bill at the PO price', amount: over })
+    const price = line.net_price ?? line.unit_price
+    const billed = money(price) + (price === line.unit_price ? '' : ' before tax')
+    const over = round2((price - poLine.unit_price) * line.quantity)
+    if (price - poLine.unit_price > (poLine.unit_price * RULES.pricePct) / 100 + 1e-9) {
+      found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is above the PO', detail: `${name} is billed at ${billed}. The PO price is ${money(poLine.unit_price)}.`, next: 'Ask the vendor to bill at the PO price', amount: over })
     } else if (over > 0) small = round2(small + over)
-    else if (over < 0) found.push({ ...at, rule: 'L5', result: 'NOTE', headline: 'Price is below the PO', detail: `${name} is billed at ${money(line.unit_price)}, below the PO price of ${money(poLine.unit_price)}.` })
+    else if (over < 0) found.push({ ...at, rule: 'L5', result: 'NOTE', headline: 'Price is below the PO', detail: `${name} is billed at ${billed}, below the PO price of ${money(poLine.unit_price)}.` })
   }
   if (small > RULES.priceInvoiceCap) {
     found.push({ rule: 'L5', result: 'HOLD', headline: 'Small price increases add up', detail: `Each line is within ${RULES.pricePct}%, but together they are ${money(small)} over. The limit is ${money(RULES.priceInvoiceCap)}.`, next: 'Ask the vendor to bill at the PO price', amount: small })
@@ -166,7 +168,7 @@ export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string
 /** Two invoice lines can point at the same PO line, so add them up. */
 export function billedPerPOLine(matches: Match[]): Map<string, number> {
   const totals = new Map<string, number>()
-  for (const { poLine, line } of matches) if (poLine) totals.set(poLine.po_line_id, (totals.get(poLine.po_line_id) ?? 0) + (line.quantity ?? 0))
+  for (const { poLine, quantity } of matches.flatMap(usesOf)) totals.set(poLine.po_line_id, (totals.get(poLine.po_line_id) ?? 0) + quantity)
   return totals
 }
 
@@ -194,7 +196,71 @@ export function checkQuantities(poLines: POLine[], billing: Map<string, number>,
   return found
 }
 
+// ---------------------------------------------------------------- bundled lines
+
+export interface Rest {
+  poId: string
+  left: Use[]
+  worth: number
+}
+
+/** What is still open on each PO, after earlier invoices and the other lines of this one. */
+export function restOfPOs(candidates: POLine[], approved: Map<string, number>, billing: Map<string, number>): Rest[] {
+  return [...new Set(candidates.map((p) => p.po_id))].map((poId) => {
+    const left = candidates.filter((p) => p.po_id === poId).flatMap((poLine) => {
+      const quantity = poLine.quantity_ordered - poLine.cancelled_quantity - (approved.get(poLine.po_line_id) ?? 0) - (billing.get(poLine.po_line_id) ?? 0)
+      return quantity > 0 ? [{ poLine, quantity }] : []
+    })
+    return { poId, left, worth: add(left.map((u) => u.quantity * u.poLine.unit_price)) }
+  })
+}
+
+/** The one PO whose open value equals the price of this line. Two that fit are never guessed between. */
+export function findBundle(line: InvoiceLine, rest: Rest[]): Rest | null {
+  const fits = rest.filter((x) => x.left.length && line.net_total !== null && near(x.worth, line.net_total))
+  return fits.length === 1 ? fits[0] : null
+}
+
+/** A bundle always waits for a person, even when the price fits. */
+export function bundleFinding(line: InvoiceLine, fit: Rest | null, rest: Rest[]): Finding {
+  const at = { rule: 'L4', result: 'HOLD' as const, line: line.line_no, amount: line.net_total ?? undefined }
+  const start = `"${line.description}" is one price for several items.`
+  if (fit) return { ...at, headline: `Line ${line.line_no} is a bundle`, detail: `${start} It equals everything still open on ${fit.poId}, ${money(fit.worth)} before tax.`, next: 'Check what was delivered, then confirm the match' }
+  const [only] = rest
+  const why = rest.length !== 1 ? 'It does not equal what is still open on any one PO.' : !only.left.length ? `Nothing is still open on ${only.poId}.` : `It is ${money(line.net_total ?? 0)} before tax, but ${money(only.worth)} is still open on ${only.poId}.`
+  return { ...at, headline: `Line ${line.line_no} is a bundle that does not fit the PO`, detail: `${start} ${why}`, next: 'Ask the vendor for an invoice that lists each item' }
+}
+
 // ---------------------------------------------------------------- totals
+
+export const withoutTax = (n: number) => round2(n / (1 + RULES.gstPct / 100))
+
+function printed(inv: ReadInvoice) {
+  const goods = add(inv.lines.map((l) => l.lineTotal ?? 0)), charges = add(inv.charges.map((c) => c.amount)), tax = add(inv.taxes.map((t) => t.amount))
+  return { goods, charges, tax, sum: round2(goods - inv.discount + charges) }
+}
+
+/**
+ * Do the printed prices already contain tax? The arithmetic decides, because "incl. GST" is also printed next to the total of normal invoices.
+ * Tax on top: goods + tax = total. Tax inside: goods = total, and any tax shown is the part inside it.
+ */
+export function pricesIncludeTax(inv: ReadInvoice): boolean {
+  const { tax, sum } = printed(inv)
+  if (inv.total === null || inv.pricesIncludeTax === false || sum <= 0 || !near(sum, inv.total)) return false
+  if (!inv.taxes.length) return true
+  return !near(sum + tax, inv.total) && near(sum - withoutTax(sum), tax)
+}
+
+/** No tax shown and nothing said about it: the vendor may simply have forgotten the tax. A price far below the PO gives that away. */
+export function checkForgottenTax(inv: ReadInvoice, matches: Match[]): Finding[] {
+  if (inv.taxes.length || inv.pricesIncludeTax === true || !pricesIncludeTax(inv)) return []
+  const low = matches.find(({ line, poLine }) => poLine && line.net_price !== null && line.net_price < poLine.unit_price * (1 - RULES.pricePct / 100))
+  if (!low) return []
+  return [{
+    rule: 'T2', result: 'HOLD', headline: 'Tax may be missing', next: 'Ask the vendor whether the prices include tax',
+    detail: `The invoice shows no tax and does not say that prices include it. If they do, "${low.line.description}" costs ${money(low.line.net_price!)} before tax, well below the PO price of ${money(low.poLine!.unit_price)}.`,
+  }]
+}
 
 export interface Totals {
   goods: number
@@ -202,17 +268,23 @@ export interface Totals {
   charges: number
   tax: number
   calculated: number
+  /** The printed prices contain tax. Everything above is then already without it. */
+  included: boolean
 }
 
 export function addUp(inv: ReadInvoice): Totals {
-  const goods = add(inv.lines.map((l) => l.lineTotal ?? 0))
-  const charges = add(inv.charges.map((c) => c.amount))
-  const tax = add(inv.taxes.map((t) => t.amount))
-  return { goods, discount: inv.discount, charges, tax, calculated: round2(goods - inv.discount + charges + tax) }
+  const sums = printed(inv)
+  const included = pricesIncludeTax(inv)
+  const net = included ? withoutTax : (n: number) => n
+  const goods = net(sums.goods), discount = net(inv.discount), charges = net(sums.charges)
+  const beforeTax = round2(goods - discount + charges)
+  const tax = included && !inv.taxes.length ? round2(sums.sum - beforeTax) : sums.tax
+  return { goods, discount, charges, tax, calculated: round2(beforeTax + tax), included }
 }
 
 export function checkTotals(inv: ReadInvoice, t: Totals): Finding[] {
   const found: Finding[] = []
+  if (t.included) found.push({ rule: 'T2', result: 'NOTE', headline: 'Prices include tax', detail: `The prices on this invoice include ${RULES.gstPct}% tax, so it was taken out before comparing with the PO. ${money(t.tax)} of the total is tax.` })
   const limit = Math.min((t.goods * RULES.chargesPct) / 100, RULES.chargesCap)
   if (t.charges > limit) found.push({ rule: 'T1', result: 'HOLD', headline: 'Freight and other charges are high', detail: `Charges are ${money(t.charges)}. The limit is ${money(round2(limit))}.`, next: 'Confirm the charges with the buyer', amount: t.charges })
   const tax = round2(((t.goods - t.discount + t.charges) * RULES.gstPct) / 100)

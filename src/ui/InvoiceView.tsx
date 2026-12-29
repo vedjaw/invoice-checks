@@ -1,7 +1,8 @@
 import type { PGlite } from '@electric-sql/pglite'
 import { useState } from 'react'
 import { approvedQuantities, poLinesFor, STEPS, UploadRefused, type Corrections, type Decision, type InvoiceStatus, type Part } from '../engine/pipeline'
-import type { POLine } from '../engine/matching'
+import { REST_OF_PO, type POLine } from '../engine/matching'
+import { addUp } from '../engine/rules'
 import type { Reading } from '../read/types'
 import { Chip, Icon, Meter, money, STATUS_ICON, STATUS_LABEL, took, when, type IconName } from './bits'
 import { DocumentView } from './DocumentView'
@@ -22,7 +23,9 @@ interface Line {
   quantity: number | null
   unit: string | null
   unit_price: number | null
+  net_unit_price: number | null
   line_total: number | null
+  matched_quantity: number | null
   po_line_id: string | null
   po_id: string | null
   po_description: string | null
@@ -41,9 +44,9 @@ async function loadInvoice(db: PGlite, id: number) {
     `SELECT r.run_id, r.started_at, r.decision, (SELECT json_agg(json_build_object('step', s.step, 'status', s.status, 'summary', s.summary, 'details', s.details, 'milliseconds', s.milliseconds) ORDER BY s.step) FROM run_steps s WHERE s.run_id = r.run_id) AS steps
      FROM runs r WHERE r.invoice_id = $1 ORDER BY r.run_id`, [id])).rows
   const lines = (await db.query<Line>(
-    `SELECT l.line_no, l.description, l.po_reference, l.quantity, l.unit_of_measure AS unit, l.unit_price, l.line_total, m.po_line_id, p.po_id, p.description AS po_description,
+    `SELECT l.line_no, l.description, l.po_reference, l.quantity, l.unit_of_measure AS unit, l.unit_price, l.net_unit_price, l.line_total, m.matched_quantity, m.po_line_id, p.po_id, p.description AS po_description,
        p.unit_price AS po_price, m.match_method AS method, m.evidence, m.status AS match_status
-     FROM invoice_line_items l LEFT JOIN invoice_line_po_matches m USING (invoice_line_id) LEFT JOIN po_line_items p USING (po_line_id) WHERE l.invoice_id = $1 ORDER BY l.line_no`, [id])).rows
+     FROM invoice_line_items l LEFT JOIN invoice_line_po_matches m USING (invoice_line_id) LEFT JOIN po_line_items p USING (po_line_id) WHERE l.invoice_id = $1 ORDER BY l.line_no, m.match_id`, [id])).rows // a confirmed bundle has one row for each PO line it covers
   const pos = [...new Set(lines.flatMap((l) => l.po_id ?? []))]
   const parts = rows[0].decision?.parts ?? []
   const openPOs = rows[0].vendor_id ? (await db.query<{ po_id: string }>(`SELECT po_id FROM purchase_orders WHERE vendor_id = $1 AND status = 'OPEN' ORDER BY po_id`, [rows[0].vendor_id])).rows.map((r) => r.po_id) : []
@@ -52,7 +55,7 @@ async function loadInvoice(db: PGlite, id: number) {
     poLines: await poLinesFor(db, pos),
     choices: await poLinesFor(db, parts.map((p) => p.poId)),
     used: await approvedQuantities(db, id),
-    exceptions: (await db.query<{ exception_id: number; rule_id: string; description: string; status: string; resolution: string | null; po_reference: string | null }>(`SELECT * FROM exceptions WHERE invoice_id = $1 ORDER BY exception_id`, [id])).rows,
+    exceptions: (await db.query<{ exception_id: number; rule_id: string; line_no: number | null; description: string; status: string; resolution: string | null; po_reference: string | null }>(`SELECT * FROM exceptions WHERE invoice_id = $1 ORDER BY exception_id`, [id])).rows,
     audit: (await db.query<{ audit_id: number; action: string; actor: string; reason: string; created_at: Date }>(`SELECT * FROM audit_logs WHERE invoice_id = $1 ORDER BY audit_id`, [id])).rows,
   }
 }
@@ -209,8 +212,11 @@ function Parts({ parts, data, fix }: { parts: Part[]; data: Data; fix: ((c: Corr
 
 /** Can a person fix this part here, by choosing a PO or a PO line? */
 function fixable(part: Part, data: Data): boolean {
-  return wrongPO(part, data) || data.lines.some((l) => part.lines.includes(l.line_no) && !l.po_line_id)
+  return wrongPO(part, data) || !!part.bundles?.length || unmatchedLines(part, data).length > 0
 }
+/** Lines a person can match by hand. A bundle is left out, because no single PO line fits it. */
+const unmatchedLines = (part: Part, data: Data) =>
+  data.lines.filter((l) => part.lines.includes(l.line_no) && !l.po_line_id && !data.exceptions.some((e) => e.status === 'OPEN' && e.rule_id === 'L4' && e.line_no === l.line_no))
 const wrongPO = (part: Part, data: Data) => data.exceptions.some((e) => e.status === 'OPEN' && ['P1', 'P2', 'P3', 'P5'].includes(e.rule_id) && (e.po_reference ?? '') === part.po)
 
 function Fix({ part, data, fix }: { part: Part; data: Data; fix: (c: Corrections) => void }) {
@@ -240,9 +246,22 @@ function Fix({ part, data, fix }: { part: Part; data: Data; fix: (c: Corrections
       </div>
     )
   }
-  const unmatched = data.lines.filter((l) => part.lines.includes(l.line_no) && !l.po_line_id)
+  const unmatched = unmatchedLines(part, data)
   const choices = data.choices.filter((c) => c.po_id === part.poId)
-  return unmatched.length && choices.length ? <MatchByHand lines={unmatched} choices={choices} fix={fix} /> : null
+  return (
+    <>
+      {part.bundles?.map((b) => (
+        <div key={b.line} className="fix">
+          <p>"{data.lines.find((l) => l.line_no === b.line)?.description}" would cover everything still open on {b.poId}:</p>
+          <ul>
+            {b.items.map((item) => <li key={item}>{item}</li>)}
+          </ul>
+          <button className="primary" onClick={() => fix({ lines: { [b.line]: REST_OF_PO } })}>Confirm this match</button>
+        </div>
+      ))}
+      {unmatched.length > 0 && choices.length > 0 && <MatchByHand lines={unmatched} choices={choices} fix={fix} />}
+    </>
+  )
 }
 
 function MatchByHand({ lines, choices, fix }: { lines: Line[]; choices: POLine[]; fix: (c: Corrections) => void }) {
@@ -299,6 +318,8 @@ function StepRow({ name, step, final }: { name: string; step?: Step; final: Invo
 
 const METHOD: Record<string, string> = { ITEM_CODE: 'Item code', SAME_WORDS: 'Same words', MODEL_NUMBER: 'Model number', AI: 'AI, then confirmed', MANUAL: 'By a person' }
 
+const Allocation = ({ status }: { status: InvoiceStatus }) => (status === ('PENDING' as string) ? <>Pending</> : <Chip status={status} />)
+
 function Lines({ lines }: { lines: Line[] }) {
   return (
     <section>
@@ -318,18 +339,34 @@ function Lines({ lines }: { lines: Line[] }) {
             </tr>
           </thead>
           <tbody>
-            {lines.map((l) => (
-              <tr key={l.line_no}>
+            {lines.map((l, i) => {
+              const bundle = l.matched_quantity !== null && l.matched_quantity !== l.quantity
+              // The other PO lines of a bundle follow underneath, without repeating the invoice line.
+              if (l.line_no === lines[i - 1]?.line_no) {
+                return (
+                  <tr key={`${l.line_no}-${l.po_line_id}`}>
+                    <td className="muted">Same line</td>
+                    <td>{l.po_description}<small>{l.po_id}, uses {l.matched_quantity}</small></td>
+                    <td colSpan={3} />
+                    <td className="num">{l.po_price === null ? '–' : money(l.po_price)}</td>
+                    <td />
+                    <td>{l.match_status && <Allocation status={l.match_status} />}</td>
+                  </tr>
+                )
+              }
+              return (
+              <tr key={`${l.line_no}-${l.po_line_id}`}>
                 <td>{l.description}{l.po_reference && <small>Printed for {l.po_reference}</small>}</td>
-                <td>{l.po_description ?? <span className="muted">No match</span>}{l.po_id && <small>{l.po_id}</small>}</td>
+                <td>{l.po_description ?? <span className="muted">No match</span>}{l.po_id && <small>{l.po_id}{bundle && `, uses ${l.matched_quantity}`}</small>}</td>
                 <td title={l.evidence ?? undefined}>{l.method ? METHOD[l.method] : '–'}</td>
                 <td className="num">{l.quantity ?? '–'} {l.unit}</td>
-                <td className="num">{l.unit_price === null ? '–' : money(l.unit_price)}</td>
+                <td className="num">{l.unit_price === null ? '–' : money(l.unit_price)}{l.net_unit_price !== null && l.net_unit_price !== l.unit_price && <small>{money(l.net_unit_price)} before tax</small>}</td>
                 <td className="num">{l.po_price === null ? '–' : money(l.po_price)}</td>
                 <td className="num">{l.line_total === null ? '–' : money(l.line_total)}</td>
-                <td>{l.match_status === null ? <span className="muted">None</span> : l.match_status === ('PENDING' as string) ? 'Pending' : <Chip status={l.match_status} />}</td>
+                <td>{l.match_status === null ? <span className="muted">None</span> : <Allocation status={l.match_status} />}</td>
               </tr>
-            ))}
+              )
+            })}
           </tbody>
         </table>
       </div>
@@ -357,7 +394,7 @@ function Balance({ data }: { data: Data }) {
             {data.poLines.map((p) => {
               const ordered = p.quantity_ordered - p.cancelled_quantity
               const before = data.used.get(p.po_line_id) ?? 0
-              const now = data.lines.filter((l) => l.po_line_id === p.po_line_id).reduce((s, l) => s + (l.quantity ?? 0), 0)
+              const now = data.lines.filter((l) => l.po_line_id === p.po_line_id).reduce((s, l) => s + (l.matched_quantity ?? 0), 0)
               return (
                 <tr key={p.po_line_id}>
                   <td>{p.description}<small>{p.po_id}</small><Meter ordered={ordered} before={before} now={now} /></td>
@@ -378,10 +415,14 @@ function Balance({ data }: { data: Data }) {
 
 function Totals({ reading, calculated }: { reading: Reading; calculated: number | null }) {
   const { invoice } = reading
+  const sums = addUp(invoice)
+  const before = sums.included ? ', before tax' : ''
   const rows: [string, string, boolean?][] = [
-    ['Goods', money(invoice.lines.reduce((s, l) => s + (l.lineTotal ?? 0), 0))],
-    ...(invoice.discount ? [['Discount', `−${money(invoice.discount)}`] as [string, string]] : []),
-    ...[...invoice.charges, ...invoice.taxes].map((a) => [a.label, money(a.amount)] as [string, string]),
+    [`Goods${before}`, money(sums.goods)],
+    ...(sums.discount ? [[`Discount${before}`, `−${money(sums.discount)}`] as [string, string]] : []),
+    ...(sums.included
+      ? [...(sums.charges ? [[`Charges${before}`, money(sums.charges)] as [string, string]] : []), ['Tax inside the prices', money(sums.tax)] as [string, string]]
+      : [...invoice.charges, ...invoice.taxes].map((a) => [a.label, money(a.amount)] as [string, string])),
     ['Calculated total', calculated === null ? '–' : money(calculated), true],
     ['Total on the invoice', invoice.total === null ? 'Not found' : money(invoice.total), true],
   ]
@@ -407,7 +448,7 @@ function Totals({ reading, calculated }: { reading: Reading; calculated: number 
 /** What this invoice added to the database. */
 function Saved({ data }: { data: Data }) {
   const matched = data.lines.filter((l) => l.po_line_id).length
-  const counts: [string, number][] = [['invoices', 1], ['invoice_line_items', data.lines.length], ['invoice_line_po_matches', matched], ['exceptions', data.exceptions.length], ['runs', data.runs.length], ['audit_logs', data.audit.length]]
+  const counts: [string, number][] = [['invoices', 1], ['invoice_line_items', new Set(data.lines.map((l) => l.line_no)).size], ['invoice_line_po_matches', matched], ['exceptions', data.exceptions.length], ['runs', data.runs.length], ['audit_logs', data.audit.length]]
   return (
     <section>
       <h2>Saved to the database</h2>

@@ -5,7 +5,7 @@ import type { Queryable } from '../db/db'
 import type { Progress } from '../read/reader'
 import { ReadFailed, type ReadInvoice, type Reading } from '../read/types'
 import { AiFailed, type Ai } from './ai'
-import { checkSuggestion, cleanNumber, evidenceFor, matchByRules, type InvoiceLine, type Match, type POLine } from './matching'
+import { checkSuggestion, cleanNumber, evidenceFor, isBundle, matchByRules, REST_OF_PO, usesOf, type InvoiceLine, type Match, type POLine, type Use } from './matching'
 import * as r from './rules'
 import { add, decide, money, type Finding, type PurchaseOrder, type Vendor } from './rules'
 
@@ -25,6 +25,13 @@ export interface Part {
   lines: number[]
   amount: number
   suggestions: { poId: string; reason: string }[]
+  /** Lines billed as one lot whose price equals everything still open on a PO. A person has to confirm. Missing on decisions saved before this rule existed. */
+  bundles?: Bundle[]
+}
+export interface Bundle {
+  line: number
+  poId: string
+  items: string[]
 }
 export interface Decision {
   decision: Exclude<InvoiceStatus, 'PROCESSING'>
@@ -36,7 +43,7 @@ export interface Decision {
 }
 export interface Corrections {
   pos?: Record<string, string> // printed PO number -> the right one
-  lines?: Record<string, string> // invoice line number -> PO line
+  lines?: Record<string, string> // invoice line number -> PO line, or REST_OF_PO for a confirmed bundle
 }
 
 export interface Deps {
@@ -70,6 +77,7 @@ interface Context {
   refs: { printed: string; id: string; ok: boolean }[]
   poLines: POLine[]
   matches: Match[]
+  bundles: Bundle[]
   /** Which PO, as printed, each line counts towards. */
   group: Map<number, string>
   stepStarted: number
@@ -124,22 +132,24 @@ async function read(c: Context): Promise<StepResult> {
   if (!inv.lines.length && inv.total === null && !inv.invoiceNumber) {
     return { summary: 'This does not look like an invoice', checks: reading.notes, findings: [{ rule: 'R1', result: 'HOLD', headline: 'This does not look like an invoice', detail: 'No invoice number, line items or total were found.', next: 'Check what was uploaded' }], stop: true }
   }
+  const t = r.addUp(inv)
+  const net = (n: number | null) => (t.included && n !== null ? r.withoutTax(n) : n)
   c.lines = inv.lines.map((l, i) => ({
     line_no: i + 1, po_reference: l.poReference, item_code: l.itemCode, description: l.description, quantity: l.quantity,
     unit: l.unit, unit_price: l.unitPrice, line_discount: l.lineDiscount, line_total: l.lineTotal,
+    net_price: net(l.unitPrice), net_total: net(l.lineTotal),
   }))
-  const t = r.addUp(inv)
   await db.transaction(async (tx) => {
     await tx.query(
       `UPDATE invoices SET vendor_invoice_number=$2, clean_invoice_number=$3, invoice_date=$4, currency=$5, po_references=$6, printed_bank_account=$7,
-         printed_bank_ifsc=$8, discount_total=$9, other_charges=$10, tax_total=$11, invoice_total=$12, calculated_total=$13, extracted_data=$14 WHERE invoice_id=$1`,
+         printed_bank_ifsc=$8, discount_total=$9, other_charges=$10, tax_total=$11, invoice_total=$12, calculated_total=$13, extracted_data=$14, prices_include_tax=$15 WHERE invoice_id=$1`,
       [c.invoiceId, inv.invoiceNumber, inv.invoiceNumber && cleanNumber(inv.invoiceNumber), inv.invoiceDate, inv.currency, inv.poNumbers, inv.bankAccount,
-        inv.bankIfsc, t.discount, t.charges, t.tax, inv.total, t.calculated, reading])
+        inv.bankIfsc, t.discount, t.charges, t.tax, inv.total, t.calculated, reading, t.included])
     for (const l of c.lines) {
       await tx.query(
-        `INSERT INTO invoice_line_items (invoice_id, line_no, po_reference, item_code, description, quantity, unit_of_measure, unit_price, line_discount, line_total)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-        [c.invoiceId, l.line_no, l.po_reference, l.item_code, l.description, l.quantity, l.unit, l.unit_price, l.line_discount, l.line_total])
+        `INSERT INTO invoice_line_items (invoice_id, line_no, po_reference, item_code, description, quantity, unit_of_measure, unit_price, line_discount, line_total, net_unit_price)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [c.invoiceId, l.line_no, l.po_reference, l.item_code, l.description, l.quantity, l.unit, l.unit_price, l.line_discount, l.line_total, l.net_price])
     }
   })
   const findings = r.checkReading(inv)
@@ -202,6 +212,8 @@ async function linesMatched(c: Context): Promise<StepResult> {
   const findings: Finding[] = [], checks: string[] = []
   const badRefs = c.refs.filter((x) => !x.ok)
   const waiting: { line: InvoiceLine; candidates: POLine[] }[] = []
+  const bundled: { line: InvoiceLine; candidates: POLine[] }[] = []
+  const leftover: { line: InvoiceLine; candidates: POLine[]; detail: string; next: string }[] = []
   let blocked = 0
 
   for (const line of c.lines) {
@@ -211,21 +223,19 @@ async function linesMatched(c: Context): Promise<StepResult> {
       continue
     }
     const candidates = ref ? c.poLines.filter((p) => p.po_id === ref.id) : c.poLines
-    const chosen = candidates.find((p) => p.po_line_id === c.corrections.lines?.[line.line_no])
+    const answer = c.corrections.lines?.[line.line_no]
+    const chosen = candidates.find((p) => p.po_line_id === answer)
     const match = chosen ? { line, poLine: chosen, method: 'MANUAL' as const, evidence: 'Chosen by a person' } : matchByRules(line, candidates)
     if (match) c.matches.push(match)
+    else if (answer === REST_OF_PO || isBundle(line)) bundled.push({ line, candidates })
     else waiting.push({ line, candidates })
   }
 
   if (waiting.length) {
     // Only now is the AI asked, and only about the lines the rules could not match.
     const ai = c.deps.ai()
-    const unmatched = (line: InvoiceLine, detail: string, next: string) => {
-      c.matches.push({ line, poLine: null, method: null, evidence: detail })
-      findings.push({ rule: 'L1', result: 'HOLD', line: line.line_no, headline: `Line ${line.line_no} could not be matched`, detail, next, amount: line.line_total ?? undefined })
-    }
     if (!ai) {
-      for (const { line } of waiting) unmatched(line, `No code, wording or model number links "${line.description}" to a PO line, and the AI helper is not connected.`, 'Connect the AI helper and check again, or choose the PO line yourself')
+      for (const x of waiting) leftover.push({ ...x, detail: `No code, wording or model number links "${x.line.description}" to a PO line, and the AI helper is not connected.`, next: 'Connect the AI helper and check again, or choose the PO line yourself' })
     } else {
       try {
         c.deps.progress?.(`Asking the AI about ${plural(waiting.length, 'line')}`)
@@ -235,37 +245,64 @@ async function linesMatched(c: Context): Promise<StepResult> {
         waiting.forEach(({ line, candidates }, i) => {
           const match = checkSuggestion(line, picks[i], candidates)
           if (match.poLine) c.matches.push(match)
-          else unmatched(line, match.evidence, 'Choose the PO line, or check with the vendor')
+          else leftover.push({ line, candidates, detail: match.evidence, next: 'Choose the PO line, or check with the vendor' })
         })
       } catch (e) {
         if (!(e instanceof AiFailed)) throw e
-        for (const { line } of waiting) unmatched(line, `The rules could not match "${line.description}". ${e.message}`, 'Check again, or choose the PO line yourself')
+        for (const x of waiting) leftover.push({ ...x, detail: `The rules could not match "${x.line.description}". ${e.message}`, next: 'Check again, or choose the PO line yourself' })
       }
     }
+  }
+
+  // Bundles come last, because what is still open depends on every other line.
+  const used = await approvedQuantities(db, c.invoiceId)
+  const restFor = (candidates: POLine[]) => r.restOfPOs(candidates, used, r.billedPerPOLine(c.matches))
+  for (const { line, candidates, detail, next } of leftover) {
+    // Not called a lot, but one unit that costs as much as several open items is a bundle too.
+    const fit = line.quantity === 1 ? r.findBundle(line, restFor(candidates)) : null
+    if (fit && fit.left.reduce((n, u) => n + u.quantity, 0) > 1) bundled.push({ line, candidates })
+    else {
+      c.matches.push({ line, poLine: null, method: null, evidence: detail })
+      findings.push({ rule: 'L1', result: 'HOLD', line: line.line_no, headline: `Line ${line.line_no} could not be matched`, detail, next, amount: line.line_total ?? undefined })
+    }
+  }
+  for (const { line, candidates } of bundled) {
+    const rest = restFor(candidates)
+    const fit = r.findBundle(line, rest)
+    if (fit && c.corrections.lines?.[line.line_no] === REST_OF_PO) {
+      c.matches.push({ line, poLine: null, method: 'MANUAL', evidence: `A person confirmed that it covers everything still open on ${fit.poId}`, bundle: fit.left })
+      continue
+    }
+    const finding = r.bundleFinding(line, fit, rest)
+    c.matches.push({ line, poLine: null, method: null, evidence: finding.detail })
+    findings.push(finding)
+    if (fit) c.bundles.push({ line: line.line_no, poId: fit.poId, items: itemsIn(fit.left) })
   }
 
   // A line with no PO of its own belongs to the PO it matched. If nothing matched, it can only belong to a PO that failed.
   for (const m of c.matches) {
     if (c.group.has(m.line.line_no)) continue
-    c.group.set(m.line.line_no, m.poLine ? c.refs.find((x) => x.id === m.poLine!.po_id)!.printed : (badRefs[0]?.printed ?? ''))
+    const poId = usesOf(m)[0]?.poLine.po_id ?? c.bundles.find((b) => b.line === m.line.line_no)?.poId
+    c.group.set(m.line.line_no, poId ? c.refs.find((x) => x.id === poId)!.printed : (badRefs[0]?.printed ?? ''))
   }
   for (const f of findings) f.po = c.group.get(f.line!)
   c.matches.sort((a, b) => a.line.line_no - b.line.line_no)
 
   await db.transaction(async (tx) => {
-    for (const m of c.matches) {
-      if (!m.poLine) continue
+    for (const m of c.matches) for (const use of usesOf(m)) {
       await tx.query(
         `INSERT INTO invoice_line_po_matches (invoice_line_id, po_line_id, matched_quantity, match_method, evidence)
          SELECT invoice_line_id, $3, $4, $5, $6 FROM invoice_line_items WHERE invoice_id = $1 AND line_no = $2`,
-        [c.invoiceId, m.line.line_no, m.poLine.po_line_id, m.line.quantity ?? 0, m.method, m.evidence])
+        [c.invoiceId, m.line.line_no, use.poLine.po_line_id, use.quantity, m.method, m.evidence])
     }
   })
-  const done = c.matches.filter((m) => m.poLine)
-  for (const m of done) checks.push(`"${m.line.description}" is ${m.poLine!.po_id}, "${m.poLine!.description}". ${m.evidence}`)
+  const done = c.matches.filter((m) => usesOf(m).length)
+  for (const m of done) checks.push(m.bundle ? `"${m.line.description}" is ${list(itemsIn(m.bundle))}. ${m.evidence}` : `"${m.line.description}" is ${m.poLine!.po_id}, "${m.poLine!.description}". ${m.evidence}`)
   if (blocked) checks.push(`${plural(blocked, 'line')} left out, because ${list(badRefs.map((x) => x.printed))} cannot be used`)
   return { summary: `${done.length} of ${plural(c.lines.length, 'line')} matched`, checks, findings }
 }
+
+const itemsIn = (uses: Use[]) => uses.map((u) => `${u.quantity} × ${u.poLine.description}`)
 
 async function numbersChecked(c: Context): Promise<StepResult> {
   const inv = c.reading!
@@ -273,10 +310,11 @@ async function numbersChecked(c: Context): Promise<StepResult> {
   const billing = r.billedPerPOLine(c.matches)
   const quantities = r.checkQuantities(c.poLines, billing, used, (id) => printedAs(c, id))
   const totals = r.addUp(inv)
-  const findings = [...quantities, ...r.checkLines(c.matches, (l) => c.group.get(l.line_no) ?? ''), ...r.checkTotals(inv, totals)]
+  const findings = [...quantities, ...r.checkLines(c.matches, (l) => c.group.get(l.line_no) ?? ''), ...r.checkForgottenTax(inv, c.matches), ...r.checkTotals(inv, totals)]
   const failed = new Set(findings.map((f) => f.rule))
   const checks: string[] = []
-  if (billing.size && !failed.has('L5')) checks.push('Unit prices match the PO')
+  if (c.matches.some((m) => m.poLine) && !failed.has('L5')) checks.push('Unit prices match the PO')
+  if (c.matches.some((m) => m.bundle)) checks.push('The bundle price equals the PO prices added up')
   if (billing.size && !quantities.length) checks.push('Quantities fit what was ordered, received and not yet billed')
   if (totals.charges && !failed.has('T1')) checks.push(`Charges of ${money(totals.charges)} are within the limit`)
   if (!failed.has('T2')) checks.push(`Tax of ${money(totals.tax)} is ${RULES.gstPct}%`)
@@ -311,6 +349,7 @@ async function buildDecision(c: Context, db: Queryable, findings: Finding[]): Pr
       next: status === 'APPROVED' ? 'Ready to pay' : (own[0]?.next ?? ''),
       amount: withLines.includes(key) ? amounts[withLines.indexOf(key)] : 0,
       suggestions: needsPO && status === 'ON_HOLD' ? await suggestPOs(c, db, linesOf(key)) : [],
+      bundles: status === 'ON_HOLD' ? c.bundles.filter((b) => c.group.get(b.line) === key) : [],
     })
   }
 
@@ -351,7 +390,7 @@ async function suggestPOs(c: Context, db: Queryable, lines: InvoiceLine[]): Prom
 async function decision(c: Context): Promise<void> {
   const save = (extra: Finding[]) => c.deps.db.transaction(async (tx) => {
     let findings = [...c.findings, ...extra]
-    if (c.matches.some((m) => m.poLine)) {
+    if (c.matches.some((m) => usesOf(m).length)) {
       // Lock the PO lines and check the balance once more, so two invoices can never use the same balance.
       const billing = r.billedPerPOLine(c.matches)
       await tx.query(`SELECT po_line_id FROM po_line_items WHERE po_line_id = ANY($1) ORDER BY po_line_id FOR UPDATE`, [[...billing.keys()]])
@@ -431,7 +470,7 @@ export async function checkAgain(db: PGlite, invoiceId: number, correction?: Cor
     await tx.query(`UPDATE exceptions SET status = 'RESOLVED', resolution = 'Checked again' WHERE invoice_id = $1 AND status = 'OPEN'`, [invoiceId])
     const what = [
       ...Object.entries(correction?.pos ?? {}).map(([printed, id]) => `Use ${id} ${printed ? `instead of ${printed}` : 'for this invoice'}`),
-      ...Object.entries(correction?.lines ?? {}).map(([line, id]) => `Match line ${line} to ${id}`),
+      ...Object.entries(correction?.lines ?? {}).map(([line, id]) => (id === REST_OF_PO ? `Line ${line} covers everything still open on its PO` : `Match line ${line} to ${id}`)),
     ]
     await audit(tx, invoiceId, what.length ? 'CORRECTED' : 'CHECK_AGAIN', what.join('. ') || 'No changes', 'REVIEWER')
     return startRun(tx, invoiceId)
@@ -444,7 +483,7 @@ export async function rejectHeld(db: PGlite, invoiceId: number): Promise<void> {
     const { rows } = await tx.query<{ decision: Decision; status: InvoiceStatus }>(`SELECT decision, status FROM invoices WHERE invoice_id = $1 FOR UPDATE`, [invoiceId])
     if (!['ON_HOLD', 'PARTIALLY_APPROVED'].includes(rows[0]?.status)) throw new UploadRefused('Nothing on this invoice is on hold.')
     const d = rows[0].decision
-    const parts = d.parts.map((p) => (p.status === 'ON_HOLD' ? { ...p, status: 'REJECTED' as const, next: 'Rejected by a person', suggestions: [] } : p))
+    const parts = d.parts.map((p) => (p.status === 'ON_HOLD' ? { ...p, status: 'REJECTED' as const, next: 'Rejected by a person', suggestions: [], bundles: [] } : p))
     const some = parts.some((p) => p.status === 'APPROVED')
     const next: Decision = { ...d, parts, decision: some ? 'PARTIALLY_APPROVED' : 'REJECTED', headline: some ? d.headline.replace('on hold', 'rejected') : d.headline, next: some ? `Pay ${money(add(parts.filter((p) => p.status === 'APPROVED').map((p) => p.amount)))}. The rest was rejected by a person` : 'Rejected by a person. Tell the vendor why' }
     await tx.query(`UPDATE invoices SET status = $2, decision = $3 WHERE invoice_id = $1`, [invoiceId, next.decision, next])
@@ -482,7 +521,7 @@ export async function execute(deps: Deps, runId: number): Promise<void> {
     const row = rows[0]
     const c: Context = {
       deps, runId, invoiceId: row.invoice_id, file: { bytes: row.file_data, type: row.file_type, hash: row.file_hash }, corrections: row.corrections,
-      saved: row.extracted_data, findings: [], reading: null, vendor: null, lines: [], refs: [], poLines: [], matches: [], group: new Map(), stepStarted: 0,
+      saved: row.extracted_data, findings: [], reading: null, vendor: null, lines: [], refs: [], poLines: [], matches: [], bundles: [], group: new Map(), stepStarted: 0,
     }
     let stopped = false
     for (let i = 0; i < STEPS.length; i++) {

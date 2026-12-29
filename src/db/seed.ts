@@ -41,6 +41,9 @@ export const ORDERS: Order[] = [
   { po: 'PO-2026-016', vendor: 'VEN-006', date: '2026-12-11', lines: [{ item: 'Wi-Fi Access Point AP-6100', qty: 8, price: 9200 }] },
   { po: 'PO-2026-017', vendor: 'VEN-006', date: '2026-12-12', lines: [{ item: 'Cat6 Cable Box CB-6305', qty: 10, price: 6800, unit: 'box' }] },
   { po: 'PO-2026-018', vendor: 'VEN-006', date: '2026-09-30', status: 'CLOSED', lines: [{ item: 'Patch Panel PP-4800 48 Port', qty: 2, price: 5400 }] },
+  // Always add new POs at the end, because line numbers are given out in this order.
+  { po: 'PO-2026-019', vendor: 'VEN-001', date: '2026-12-14', lines: [
+    { item: 'Arvo Keyboard KB-1200', qty: 10, price: 1500 }, { item: 'Arvo Mouse MS-3100', qty: 10, price: 700 }, { item: 'Arvo Headset HS-5200', qty: 10, price: 2800 }] },
 ]
 
 /** Invoices approved before today, so some POs already have part of their balance used. */
@@ -50,23 +53,28 @@ const HISTORY = [
   { number: 'SPH-0412', vendor: 'VEN-003', date: '2026-11-12', po: 'PO-2026-010', line: 'POL-013', item: 'Box File Foolscap', qty: 60, price: 140, unit: 'pcs' },
 ]
 
-export async function seed(db: Queryable): Promise<void> {
+/** Vendors, POs and receipts. Safe to run again: rows that are already there stay as they are. */
+export async function seedOrders(db: Queryable): Promise<void> {
   for (const v of VENDORS) {
-    await db.query(`INSERT INTO vendors (vendor_id, legal_name, gstin, billing_email, contact_phone, bank_account, bank_ifsc) VALUES ($1,$2,$3,$4,$5,$6,$7)`, v)
+    await db.query(`INSERT INTO vendors (vendor_id, legal_name, gstin, billing_email, contact_phone, bank_account, bank_ifsc) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, v)
   }
   let n = 0
   for (const o of ORDERS) {
-    await db.query(`INSERT INTO purchase_orders (po_id, vendor_id, po_date, status) VALUES ($1,$2,$3,$4)`, [o.po, o.vendor, o.date, o.status ?? 'OPEN'])
+    await db.query(`INSERT INTO purchase_orders (po_id, vendor_id, po_date, status) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [o.po, o.vendor, o.date, o.status ?? 'OPEN'])
     for (const l of o.lines) {
       const id = `POL-${String(++n).padStart(3, '0')}`
       await db.query(
-        `INSERT INTO po_line_items (po_line_id, po_id, item_code, description, quantity_ordered, unit_of_measure, unit_price) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        `INSERT INTO po_line_items (po_line_id, po_id, item_code, description, quantity_ordered, unit_of_measure, unit_price) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
         [id, o.po, l.code ?? null, l.item, l.qty, l.unit ?? 'pcs', l.price],
       )
       const received = o.status === 'CANCELLED' ? 0 : (l.received ?? l.qty)
-      await db.query(`INSERT INTO goods_receipts (po_line_id, quantity_accepted) VALUES ($1,$2)`, [id, received])
+      await db.query(`INSERT INTO goods_receipts (po_line_id, quantity_accepted) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [id, received])
     }
   }
+}
+
+export async function seed(db: Queryable): Promise<void> {
+  await seedOrders(db)
   for (const h of HISTORY) {
     const goods = h.qty * h.price
     const tax = Math.round(goods * 18) / 100
@@ -78,8 +86,8 @@ export async function seed(db: Queryable): Promise<void> {
         { decision: 'APPROVED', headline: `Matched ${h.po} (loaded with the sample data)` }, `${h.date}T10:00:00Z`],
     )
     const line = await db.query<{ invoice_line_id: number }>(
-      `INSERT INTO invoice_line_items (invoice_id, line_no, po_reference, description, quantity, unit_of_measure, unit_price, line_total)
-       VALUES ($1,1,$2,$3,$4,$5,$6,$7) RETURNING invoice_line_id`,
+      `INSERT INTO invoice_line_items (invoice_id, line_no, po_reference, description, quantity, unit_of_measure, unit_price, net_unit_price, line_total)
+       VALUES ($1,1,$2,$3,$4,$5,$6,$6,$7) RETURNING invoice_line_id`,
       [invoice.rows[0].invoice_id, h.po, h.item, h.qty, h.unit, h.price, goods],
     )
     await db.query(

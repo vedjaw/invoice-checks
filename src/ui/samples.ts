@@ -32,12 +32,14 @@ export const SAMPLE_GROUPS: SampleGroup[] = [
   },
   {
     title: 'Edge cases',
-    about: 'Things that should make the process stop and explain itself.',
+    about: 'Invoices that need more than a straight match.',
     samples: [
       { file: '06-duplicate-photo.jpg', title: 'First laptop invoice sent again', kind: 'Photo', expect: 'Rejected as a duplicate, if "First 4 laptops" ran before' },
       { file: '07-bank-changed-scan.pdf', title: 'Bank account changed', kind: 'Scanned PDF', expect: 'On hold, possible fraud' },
       { file: '08-no-po-photo.jpg', title: 'No PO number', kind: 'Photo', expect: 'On hold, suggests the right PO' },
       { file: '09-different-wording.pdf', title: "Vendor's own product names", kind: 'PDF', expect: 'Needs the AI helper, or a person' },
+      { file: '10-tax-included.jpg', title: 'Tax already inside the prices', kind: 'Picture', expect: 'Approved, tax is taken out before comparing' },
+      { file: '11-bundled-line.pdf', title: 'Several items billed as 1 lot', kind: 'PDF', expect: 'On hold until a person confirms the match' },
     ],
   },
 ]

@@ -143,6 +143,7 @@ input[type='search'], select { font: inherit; color: inherit; background: var(--
 .part .amount { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
 .fix { display: grid; gap: 12px; margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
 .fix label { display: grid; gap: 4px; font-size: 0.92rem; }
+.fix ul { padding-left: 20px; }
 .fix .choose { display: flex; gap: 8px; }
 .fix button { white-space: nowrap; justify-self: start; }
 .fix select { width: 100%; }

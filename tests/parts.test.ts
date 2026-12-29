@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 import { AiFailed, openRouter } from '../src/engine/ai'
 import { checkSuggestion, matchByRules, type InvoiceLine, type POLine } from '../src/engine/matching'
 import { findPOs, parseInvoice, toDate, toGstin, toNumber } from '../src/read/parse'
-import type { Word } from '../src/read/types'
+import { page } from './layout'
 
 test('numbers, dates, PO numbers and tax numbers as printed or misread', () => {
   expect(['1,48,680.00', 'Rs.500', '-5,000.00', '(500)', '1,48,680,00', '2.5', '10', 'abc', '14-inch'].map(toNumber)).toEqual([148680, 500, -5000, -500, 148680, 2.5, 10, null, null])
@@ -12,19 +12,6 @@ test('numbers, dates, PO numbers and tax numbers as printed or misread', () => {
   expect(toGstin('29AAKCK482IM1Z5')).toBe('29AAKCK4821M1Z5')
   expect(toGstin('123')).toBeNull()
 })
-
-/** Lays out rows of [x, text] as words, 10 units tall. */
-const page = (rows: [number, string][][]) => {
-  const words: Word[] = rows.flatMap((row, y) => row.flatMap(([x, text]) => {
-    let at = x
-    return text.split(' ').map((t) => {
-      const w = { text: t, x0: at, x1: at + t.length * 5, y0: y * 20, y1: y * 20 + 10, confidence: 100 }
-      at = w.x1 + 4
-      return w
-    })
-  }))
-  return [{ width: 600, height: 800, words }]
-}
 
 test('reads a layout it has never seen, with no table heading', () => {
   const inv = parseInvoice(page([
@@ -37,7 +24,7 @@ test('reads a layout it has never seen, with no table heading', () => {
 })
 
 const po = (id: string, description: string, unit_price: number): POLine => ({ po_line_id: id, po_id: 'P', item_code: null, description, quantity_ordered: 5, cancelled_quantity: 0, received: 5, unit_of_measure: 'pcs', unit_price })
-const line = (description: string, unit_price: number): InvoiceLine => ({ line_no: 1, po_reference: null, item_code: null, description, quantity: 1, unit: 'pcs', unit_price, line_discount: 0, line_total: unit_price })
+const line = (description: string, unit_price: number): InvoiceLine => ({ line_no: 1, po_reference: null, item_code: null, description, quantity: 1, unit: 'pcs', unit_price, line_discount: 0, line_total: unit_price, net_price: unit_price, net_total: unit_price })
 
 test('matching never guesses between two that fit', () => {
   const twins = [po('A', 'Desk Lamp', 900), po('B', 'Desk Lamp', 900)]

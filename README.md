@@ -17,11 +17,13 @@ Everything runs in the browser. There is no server.
 | 3. Vendor and duplicates | Tax number, bank details, earlier invoices | `src/engine/rules.ts` |
 | 4. POs found | Does each PO exist, belong to this vendor, and stay open? | `src/engine/rules.ts` |
 | 5. Lines matched | Item code, then same words, then model number, then AI | `src/engine/matching.ts` |
-| 6. Numbers checked | Price, tax, total, and quantity against what earlier invoices already used | `src/engine/rules.ts` |
+| 6. Numbers checked | Price, tax, total, and quantity against what earlier invoices already used. Tax inside the prices is taken out first | `src/engine/rules.ts` |
 | 7. Decision | One result per PO, then one for the invoice | `src/engine/pipeline.ts` |
 
 - **Database:** PostgreSQL running in the browser ([PGlite](https://pglite.dev)). 11 tables in `src/db/schema.ts`, sample data in `src/db/seed.ts`. Each visitor has their own copy, kept in their browser.
 - **AI is a fallback.** It is asked only about lines the rules cannot match. Its suggestion is used only if the model number, or the unit and price, agree. It uses free models through OpenRouter.
+- **Tax inside the prices:** the arithmetic decides. If the lines alone add up to the total, tax is inside them, so it is taken out before comparing with the PO. If no tax is shown and the price is then far below the PO, the invoice is held, because the vendor may have forgotten the tax.
+- **Bundled lines** ("IT equipment, 1 lot") always wait for a person. If the price equals everything still open on the PO, the page suggests that match.
 - **No key in the code.** This page is public, so each person connects their own OpenRouter account with the "AI helper" button. The key stays in their browser.
 - **Pace:** each step is shown for at least 0.45 seconds so people can follow. The times printed are the real ones.
 

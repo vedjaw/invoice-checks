@@ -1,0 +1,42 @@
+# Invoice checks
+
+Upload a vendor invoice (PDF, scan or phone photo). The page reads it, matches it to purchase orders already in the database, and gives a decision with reasons. Each PO on an invoice gets its own decision.
+
+**Live page:** https://vedjaw.github.io/invoice-checks/
+
+All companies, invoices and numbers are fictional. Do not upload real invoices.
+
+## How it works
+
+Everything runs in the browser. There is no server.
+
+| Step | What happens | Code |
+|---|---|---|
+| 1. Received | Save the file, refuse exact copies | `src/engine/pipeline.ts` |
+| 2. Read | Digital PDF: take the text. Scan or photo: straighten, even out the light, OCR (Tesseract) | `src/read/` |
+| 3. Vendor and duplicates | Tax number, bank details, earlier invoices | `src/engine/rules.ts` |
+| 4. POs found | Does each PO exist, belong to this vendor, and stay open? | `src/engine/rules.ts` |
+| 5. Lines matched | Item code, then same words, then model number, then AI | `src/engine/matching.ts` |
+| 6. Numbers checked | Price, tax, total, and quantity against what earlier invoices already used | `src/engine/rules.ts` |
+| 7. Decision | One result per PO, then one for the invoice | `src/engine/pipeline.ts` |
+
+- **Database:** PostgreSQL running in the browser ([PGlite](https://pglite.dev)). 11 tables in `src/db/schema.ts`, sample data in `src/db/seed.ts`. Each visitor has their own copy, kept in their browser.
+- **AI is a fallback.** It is asked only about lines the rules cannot match. Its suggestion is used only if the model number, or the unit and price, agree. It uses free models through OpenRouter.
+- **No key in the code.** This page is public, so each person connects their own OpenRouter account with the "AI helper" button. The key stays in their browser.
+- **Pace:** each step is shown for at least 0.45 seconds so people can follow. The times printed are the real ones.
+
+## Run it
+
+```bash
+npm ci
+npm run dev
+npm test
+```
+
+`uv run tools/make_samples.py` recreates the sample invoices (on a Mac, for the fonts).
+
+## Limits
+
+- Reading uses labels, positions and arithmetic, not AI. An unusual layout or a blurry photo goes on hold instead of being guessed.
+- GST is assumed to be 18% on everything, and all POs are in rupees.
+- Data is not shared between people or devices.

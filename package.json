@@ -1,0 +1,29 @@
+{
+  "name": "invoice-checks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "assets": "node tools/copy-assets.mjs",
+    "dev": "npm run assets && vite",
+    "test": "vitest run",
+    "build": "npm run assets && tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "pdfjs-dist": "6.5.438",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tesseract.js": "7.0.0"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "@tesseract.js-data/eng": "1.0.0",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@types/node": "26.6.12",
+    "@vitejs/plugin-react": "6.4.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

@@ -1,0 +1,237 @@
+/** Every check, as plain functions: values in, findings out. No AI and no database. */
+import { RULES } from '../config'
+import type { ReadInvoice } from '../read/types'
+import { cleanNumber, cleanUnit, type InvoiceLine, type Match, type POLine } from './matching'
+
+export type Result = 'HOLD' | 'REJECT' | 'NOTE'
+export interface Finding {
+  rule: string
+  result: Result
+  headline: string
+  detail: string
+  next?: string
+  amount?: number
+  /** The PO this is about, as printed. Left out when the whole invoice is affected. */
+  po?: string
+  line?: number
+}
+export interface Vendor {
+  vendor_id: string
+  legal_name: string
+  gstin: string
+  contact_phone: string
+  bank_account: string
+  bank_ifsc: string
+  status: string
+}
+export interface PurchaseOrder {
+  po_id: string
+  vendor_id: string
+  currency: string
+  status: string
+}
+
+export const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
+export const add = (values: number[]) => round2(values.reduce((a, b) => a + b, 0))
+export const money = (n: number) => (n < 0 ? '-' : '') + '₹' + Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: Number.isInteger(round2(n)) ? 0 : 2, maximumFractionDigits: 2 })
+const near = (a: number, b: number) => Math.abs(a - b) <= RULES.rounding + 1e-9
+
+// ---------------------------------------------------------------- reading
+
+export function checkReading(inv: ReadInvoice): Finding[] {
+  const found: Finding[] = []
+  const missing = [!inv.invoiceNumber && 'invoice number', !inv.invoiceDate && 'invoice date', inv.total === null && 'total', !inv.lines.length && 'line items'].filter(Boolean)
+  if (missing.length) {
+    found.push({ rule: 'R2', result: 'HOLD', headline: `Missing ${missing.join(' and ')}`, detail: `Could not find: ${missing.join(', ')}.`, next: 'Check the document, or ask the vendor for a clearer copy' })
+  }
+  if (inv.unsure.length) {
+    found.push({ rule: 'R3', result: 'HOLD', headline: 'Some values are hard to read', detail: `The text recognition was not sure about: ${inv.unsure.join(', ')}.`, next: 'Check these values against the document' })
+  }
+  return found
+}
+
+// ---------------------------------------------------------------- vendor
+
+export function findVendor(name: string | null, gstin: string | null, vendors: Vendor[]): { vendor: Vendor | null; how: string; finding?: Finding } {
+  const byTax = gstin && vendors.find((v) => v.gstin === gstin)
+  if (byTax) return { vendor: byTax, how: 'tax number (GSTIN)' }
+  const byName = name && vendors.find((v) => cleanNumber(v.legal_name) === cleanNumber(name))
+  if (byName && !gstin) return { vendor: byName, how: 'name, because the tax number was not readable' }
+  if (byName) {
+    return { vendor: byName, how: 'name', finding: { rule: 'V3', result: 'HOLD', headline: 'Vendor tax number does not match', detail: `The name matches ${byName.legal_name}, but the GSTIN on the invoice is different from our record.`, next: "Check the vendor's tax registration" } }
+  }
+  return { vendor: null, how: '', finding: { rule: 'V1', result: 'HOLD', headline: 'Vendor not found', detail: `${name ?? 'The vendor on this invoice'} is not on the approved vendor list.`, next: 'Check whether this vendor should be onboarded' } }
+}
+
+export function checkVendor(vendor: Vendor, inv: ReadInvoice): Finding[] {
+  const found: Finding[] = []
+  if (vendor.status !== 'ACTIVE') {
+    const status = vendor.status.toLowerCase()
+    found.push({ rule: 'V2', result: 'HOLD', headline: `Vendor is ${status}`, detail: `${vendor.legal_name} is marked ${status}.`, next: 'Check with procurement' })
+  }
+  const differs = (printed: string | null, ours: string) => printed !== null && cleanNumber(printed) !== cleanNumber(ours)
+  if (differs(inv.bankAccount, vendor.bank_account) || differs(inv.bankIfsc, vendor.bank_ifsc)) {
+    found.push({
+      rule: 'V4', result: 'HOLD', headline: 'Bank details have changed', amount: inv.total ?? undefined,
+      detail: 'The bank details on the invoice are not the ones on our vendor record. This is a common fraud pattern.',
+      next: `Call the vendor on the number we already have (${vendor.contact_phone}), not one printed on the invoice`,
+    })
+  }
+  return found
+}
+
+// ---------------------------------------------------------------- duplicates
+
+export interface OtherInvoice {
+  vendor_invoice_number: string | null
+  clean_invoice_number: string | null
+  invoice_date: string | null
+  invoice_total: number | null
+  status: string
+}
+
+/** `others` are the same vendor's approved, partly approved and held invoices. */
+export function checkDuplicates(inv: ReadInvoice, others: OtherInvoice[]): Finding[] {
+  const number = inv.invoiceNumber && cleanNumber(inv.invoiceNumber)
+  const amount = inv.total ?? undefined
+  const same = others.filter((o) => number && o.clean_invoice_number === number)
+  const paid = same.find((o) => o.status !== 'ON_HOLD')
+  if (paid) {
+    const label = paid.vendor_invoice_number
+    if (paid.invoice_total === inv.total) {
+      return [{ rule: 'D2', result: 'REJECT', headline: `Duplicate of ${label}`, detail: `${label} from this vendor was already processed for the same amount, ${money(inv.total!)}.`, next: 'No action needed. Nothing will be paid twice', amount }]
+    }
+    return [{ rule: 'D3', result: 'HOLD', headline: `Invoice number ${label} was already used`, detail: `${label} was processed for ${money(paid.invoice_total ?? 0)}. This one is for a different amount.`, next: 'Ask the vendor to issue a new invoice number', amount }]
+  }
+  if (same.length) {
+    return [{ rule: 'D4', result: 'HOLD', headline: `Another ${same[0].vendor_invoice_number} is on hold`, detail: 'This may be a corrected copy of an invoice that is still on hold.', next: 'Compare the two, then reject the one you do not need', amount }]
+  }
+  const twin = others.find((o) => inv.total !== null && o.invoice_total === inv.total && o.invoice_date === inv.invoiceDate)
+  if (twin) {
+    return [{ rule: 'D5', result: 'HOLD', headline: `Possible duplicate of ${twin.vendor_invoice_number}`, detail: `Same vendor, date and total as ${twin.vendor_invoice_number}, but a different number.`, next: 'Compare the two invoices', amount }]
+  }
+  return []
+}
+
+// ---------------------------------------------------------------- purchase orders
+
+/** `printed` is what the invoice says. `id` is the PO being used, which differs only if a person corrected it. */
+export function checkPO(printed: string, id: string, po: PurchaseOrder | undefined, vendor: Vendor): Finding | null {
+  if (!po) return { rule: 'P2', result: 'HOLD', po: printed, headline: `${id} not found`, detail: `The invoice quotes ${id}, which is not in our purchase orders.`, next: 'Ask the vendor to confirm the PO number' }
+  if (po.vendor_id !== vendor.vendor_id) {
+    // Never say whose PO it is.
+    return { rule: 'P3', result: 'HOLD', po: printed, headline: `${id} is not valid for this vendor`, detail: `${id} could not be validated against this vendor's account.`, next: 'Ask the vendor to confirm the PO number' }
+  }
+  if (po.status === 'CANCELLED') return { rule: 'P4', result: 'REJECT', po: printed, headline: `${id} is cancelled`, detail: `${id} was cancelled, so nothing can be billed to it.`, next: 'Tell the vendor the PO was cancelled' }
+  if (po.status !== 'OPEN') return { rule: 'P5', result: 'HOLD', po: printed, headline: `${id} is ${po.status.toLowerCase()}`, detail: `${id} is ${po.status.toLowerCase()} and not open for invoices.`, next: 'Check with procurement' }
+  return null
+}
+
+// ---------------------------------------------------------------- lines and quantities
+
+/** Arithmetic, unit and price on each line. `poOf` gives the PO each line counts towards. */
+export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string): Finding[] {
+  const found: Finding[] = []
+  let small = 0
+  for (const { line, poLine } of matches) {
+    const at = { po: poOf(line), line: line.line_no }
+    const name = `"${line.description}"`
+    if (line.quantity === null || line.unit_price === null || line.line_total === null) {
+      found.push({ ...at, rule: 'L6', result: 'HOLD', headline: 'A line is incomplete', detail: `${name} is missing a quantity, price or total.`, next: 'Ask the vendor for a corrected invoice' })
+      continue
+    }
+    if (line.quantity <= 0 || line.unit_price < 0 || line.line_total < 0) {
+      found.push({ ...at, rule: 'L6', result: 'HOLD', headline: 'A line is negative or zero', detail: `${name} looks like a credit or correction, which needs a person.`, next: 'Check this line with the vendor' })
+    }
+    const expected = round2(line.quantity * line.unit_price - line.line_discount)
+    if (!near(expected, line.line_total)) {
+      found.push({ ...at, rule: 'L6', result: 'HOLD', headline: 'A line does not add up', detail: `${name} should come to ${money(expected)} but shows ${money(line.line_total)}.`, next: 'Ask the vendor for a corrected invoice', amount: Math.abs(expected - line.line_total) })
+    }
+    if (!poLine) continue
+    if (line.unit && cleanUnit(line.unit) !== cleanUnit(poLine.unit_of_measure)) {
+      found.push({ ...at, rule: 'L3', result: 'HOLD', headline: 'Units do not match', detail: `${name} is billed per ${line.unit}, but the PO is per ${poLine.unit_of_measure}.`, next: 'Confirm the pack size with the vendor' })
+    }
+    const over = round2((line.unit_price - poLine.unit_price) * line.quantity)
+    if (line.unit_price - poLine.unit_price > (poLine.unit_price * RULES.pricePct) / 100 + 1e-9) {
+      found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is above the PO', detail: `${name} is billed at ${money(line.unit_price)}. The PO price is ${money(poLine.unit_price)}.`, next: 'Ask the vendor to bill at the PO price', amount: over })
+    } else if (over > 0) small = round2(small + over)
+    else if (over < 0) found.push({ ...at, rule: 'L5', result: 'NOTE', headline: 'Price is below the PO', detail: `${name} is billed at ${money(line.unit_price)}, below the PO price of ${money(poLine.unit_price)}.` })
+  }
+  if (small > RULES.priceInvoiceCap) {
+    found.push({ rule: 'L5', result: 'HOLD', headline: 'Small price increases add up', detail: `Each line is within ${RULES.pricePct}%, but together they are ${money(small)} over. The limit is ${money(RULES.priceInvoiceCap)}.`, next: 'Ask the vendor to bill at the PO price', amount: small })
+  } else if (small > 0) found.push({ rule: 'L5', result: 'NOTE', headline: 'Price is slightly above the PO', detail: `${money(small)} over the PO price in total, which is within the limit.` })
+  return found
+}
+
+/** Two invoice lines can point at the same PO line, so add them up. */
+export function billedPerPOLine(matches: Match[]): Map<string, number> {
+  const totals = new Map<string, number>()
+  for (const { poLine, line } of matches) if (poLine) totals.set(poLine.po_line_id, (totals.get(poLine.po_line_id) ?? 0) + (line.quantity ?? 0))
+  return totals
+}
+
+/** The cumulative check. Billable now = the smaller of ordered and received, minus what earlier invoices already used. */
+export function checkQuantities(poLines: POLine[], billing: Map<string, number>, approved: Map<string, number>, printedAs: (poId: string) => string): Finding[] {
+  const found: Finding[] = []
+  for (const p of poLines) {
+    const now = billing.get(p.po_line_id) ?? 0
+    if (now <= 0) continue
+    const before = approved.get(p.po_line_id) ?? 0
+    const ordered = p.quantity_ordered - p.cancelled_quantity
+    const total = before + now
+    const history = `Earlier invoices used ${before}, this one adds ${now}.`
+    const at = { result: 'HOLD' as const, po: printedAs(p.po_id) }
+    if (total > ordered) {
+      const left = Math.max(ordered - before, 0)
+      found.push({
+        ...at, rule: 'Q1', headline: `Billed ${total} of ${ordered} ordered`, detail: `${p.po_id} is for ${ordered} × "${p.description}". ${history}`,
+        next: left ? `Ask the vendor for a corrected invoice for ${left}` : 'Ask the vendor why this was billed. The PO is already fully used', amount: round2((total - ordered) * p.unit_price),
+      })
+    } else if (total > p.received) {
+      found.push({ ...at, rule: 'Q2', headline: `Only ${p.received} of ${total} billed have arrived`, detail: `"${p.description}": ${p.received} received. ${history}`, next: 'Wait for the goods, then check this invoice again', amount: round2((total - p.received) * p.unit_price) })
+    }
+  }
+  return found
+}
+
+// ---------------------------------------------------------------- totals
+
+export interface Totals {
+  goods: number
+  discount: number
+  charges: number
+  tax: number
+  calculated: number
+}
+
+export function addUp(inv: ReadInvoice): Totals {
+  const goods = add(inv.lines.map((l) => l.lineTotal ?? 0))
+  const charges = add(inv.charges.map((c) => c.amount))
+  const tax = add(inv.taxes.map((t) => t.amount))
+  return { goods, discount: inv.discount, charges, tax, calculated: round2(goods - inv.discount + charges + tax) }
+}
+
+export function checkTotals(inv: ReadInvoice, t: Totals): Finding[] {
+  const found: Finding[] = []
+  const limit = Math.min((t.goods * RULES.chargesPct) / 100, RULES.chargesCap)
+  if (t.charges > limit) found.push({ rule: 'T1', result: 'HOLD', headline: 'Freight and other charges are high', detail: `Charges are ${money(t.charges)}. The limit is ${money(round2(limit))}.`, next: 'Confirm the charges with the buyer', amount: t.charges })
+  const tax = round2(((t.goods - t.discount + t.charges) * RULES.gstPct) / 100)
+  if (!near(tax, t.tax)) found.push({ rule: 'T2', result: 'HOLD', headline: 'Tax does not match the expected rate', detail: `At ${RULES.gstPct}% the tax should be ${money(tax)}. The invoice shows ${money(t.tax)}.`, next: 'Ask the vendor to check the tax', amount: Math.abs(tax - t.tax) })
+  if (inv.total !== null && !near(t.calculated, inv.total)) found.push({ rule: 'T3', result: 'HOLD', headline: 'The total does not add up', detail: `The parts come to ${money(t.calculated)}, but the invoice says ${money(inv.total)}.`, next: 'Ask the vendor for a corrected invoice', amount: Math.abs(t.calculated - inv.total) })
+  if (inv.currency !== 'INR') found.push({ rule: 'T4', result: 'HOLD', headline: 'Currency differs from the PO', detail: `The invoice is in ${inv.currency}, but the PO is in INR.`, next: 'Check with the vendor' })
+  return found
+}
+
+/** Any reject wins, then any hold, otherwise approve. */
+export function decide(findings: Finding[]): 'APPROVED' | 'ON_HOLD' | 'REJECTED' {
+  if (findings.some((f) => f.result === 'REJECT')) return 'REJECTED'
+  return findings.some((f) => f.result === 'HOLD') ? 'ON_HOLD' : 'APPROVED'
+}
+
+/** Splits the invoice total between its POs in proportion to the goods, so every rupee lands in exactly one part. */
+export function share(total: number, goods: number[]): number[] {
+  const all = add(goods)
+  const parts = goods.map((g) => (all ? round2((total * g) / all) : 0))
+  if (parts.length) parts[parts.length - 1] = round2(total - add(parts.slice(0, -1)))
+  return parts
+}

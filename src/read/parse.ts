@@ -1,52 +1,22 @@
 /** Turning words on a page into invoice fields. No AI and no per-vendor templates: labels, positions and arithmetic. */
-import { sameCompany } from '../company'
 import { BUYER } from '../config'
-import type { Amount, Box, PageWords, ReadInvoice, ReadLine, Word } from './types'
+import { dateIn, endsWithDate, toDate } from './dates'
+import { bankDetails, billedTo, currencyOf, documentKind, owed, paidRemark, type Found } from './notices'
+import { findPOs, inColumn, poWords, sortPOs, underLabels } from './orders'
+import { cells, textOf, toRows, type Row, type Token } from './rows'
+import { findTable, readByColumns, taxSummaryRows, type Kind, type TableColumn } from './table'
+import { closestUnit, LOT, toNumber } from './values'
+import { vendorName } from './vendor'
+import type { Amount, Box, PageWords, ReadInvoice, ReadLine } from './types'
 
-interface Token extends Word {
-  page: number
-}
-type Row = Token[]
-
-/** One price for several items. Only an exact word counts, because "pot" and "lot" are one letter apart. */
-const LOT = /^(lots?|ls|lumpsum|jobs?)$/
-const UNITS = ['pcs', 'pc', 'nos', 'no', 'ea', 'each', 'unit', 'units', 'kg', 'box', 'boxes', 'pack', 'packs', 'pair', 'pairs', 'can', 'cans', 'set', 'sets', 'ltr', 'mtr', 'roll', 'rolls']
+export { isDate, toDate } from './dates'
+export { findPOs } from './orders'
+export { toNumber } from './values'
 
 // ---------------------------------------------------------------- small readers
 
-/** "1,48,680.00", "Rs. 500", "-5,000.00" and "(500)" all become numbers. Anything else is null. */
-export function toNumber(text: string): number | null {
-  const negative = /^[-–—(]/.test(text.trim())
-  const t = text.replace(/^(?:rs\.?|inr|₹)/i, '').replace(/[₹\s()|–—-]/g, '').replace(/[.,]+$/, '')
-  if (!/^\d[\d.,]*$/.test(t)) return null
-  const cents = t.match(/[.,](\d{2})$/)
-  const whole = (cents ? t.slice(0, -3) : t).replace(/[.,]/g, '')
-  const plainDecimal = !cents && t.match(/^(\d+)\.(\d{1,3})$/) // a quantity such as 2.5
-  const value = plainDecimal ? Number(t) : Number(whole + (cents ? '.' + cents[1] : ''))
-  return negative ? -value : value
-}
-
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
-
-/** Day first, as printed in India. Returns YYYY-MM-DD. */
-export function toDate(text: string): string | null {
-  const m =
-    text.match(/\b(\d{1,2})(?:st|nd|rd|th)?[\s\-/.,]+([A-Za-z]{3})[a-z]*[\s\-/.,]+(\d{4})\b/) ?? text.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})\b/)
-  const iso = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/)
-  if (!m && !iso) return null
-  const [day, month, year] = m ? [Number(m[1]), /\d/.test(m[2]) ? Number(m[2]) : MONTHS.indexOf(m[2].toLowerCase()) + 1, Number(m[3])] : [Number(iso![3]), Number(iso![2]), Number(iso![1])]
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null
-  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
-}
-
 const asDigits = (t: string) => t.replace(/[OQD]/gi, '0').replace(/[Il|]/g, '1').replace(/S/g, '5').replace(/B/g, '8')
 const asLetters = (t: string) => t.replace(/0/g, 'O').replace(/1/g, 'I').replace(/5/g, 'S').replace(/8/g, 'B')
-
-/** PO-2026-001, however it is spaced, and with O read as 0 or read twice. */
-export function findPOs(text: string): string[] {
-  const found = [...text.matchAll(/\bP\s?[O0]{1,2}\s*[-–—_ ]?\s*(2[O0]\d{2})\s*[-–—_ ]\s*([\dOIl]{3})\b/gi)]
-  return found.map((m) => `PO-${asDigits(m[1])}-${asDigits(m[2])}`)
-}
 
 /** A GSTIN is 2 digits, 5 letters, 4 digits, a letter, a character, Z and a check character. That fixes most O/0 and S/5 mix-ups. */
 export function toGstin(token: string): string | null {
@@ -54,6 +24,27 @@ export function toGstin(token: string): string | null {
   if (t.length !== 15) return null
   const fixed = asDigits(t.slice(0, 2)) + asLetters(t.slice(2, 7)) + asDigits(t.slice(7, 11)) + asLetters(t[11]) + t[12] + (t[13] === '2' ? 'Z' : t[13]) + t[14]
   return /^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]$/.test(fixed) ? fixed : null
+}
+
+/** An e-way bill, a proforma or an original invoice has a number too, but not the one of this invoice. */
+const NOT_THIS = String.raw`(?<!\bway |\bpro-?forma |\bpro forma |\boriginal |\bquotation |\btransport |\bagainst )`
+const NUMBER_LABEL = new RegExp(String.raw`${NOT_THIS}\b(?:(?:invoice|inv|bill)\.?\s*(?:(?:serial|ref|reference)\.?\s*)?|document\s+|voucher\s+)(?:(?:no|number|num|id|ref|reference)\b|#)[\s.:#]*`, 'i')
+/** "Invoice: 2031" or "Invoice KTS-2031". The title "TAX INVOICE" alone is not a label. */
+const LOOSE_NUMBER_LABEL = new RegExp(String.raw`${NOT_THIS}\b(?:invoice|inv|bill)\s*(?::\s*|[.#]*\s*(?=\S*\d))`, 'i')
+/** From sure to less sure. A supply, order or e-way bill date is not the date of the invoice. */
+const DATE_LABELS = [
+  new RegExp(String.raw`${NOT_THIS}\b(?:(?:invoice|inv|bill)\.?\s*(?:date|dt)|date\s+of\s+(?:invoice|bill|issue)|(?:issue|invoice issue)\s+date)\b\s*[:.]*`, 'i'),
+  /(?<!\b(?:due|delivery|note|order|po|p\.o\.|purchase|supply|dispatch|despatch|shipping|shipment|ship|challan|dc|lr|gr|grn|receipt|ack|acknowledgement|payment|expiry|validity|bill)\s)\b(?:dated?|dt)\b(?!\s+of\s+(?:supply|delivery|dispatch|despatch|removal|order|receipt|expiry|payment))\s*[:.]*/i,
+]
+/** "Challan no. 4512 dated 20 Dec 2026" is the date of the challan. */
+const OTHER_PAPER = /\b(?:challan|d\.?c|l\.?r|g\.?r|lorry|docket|awb|consignment|way|ack\w*|irn|order|p\.?o|purchase|contract|agreement|quotation|quote|estimate|notification|circular|certificate|registration|licen[cs]e|policy|cheque|receipt|utr|neft|advance|payment|paid|received|deliver\w*|di?e?spatch\w*|supply|due|valid|terms?|rule|act)\b/i
+const ofOtherPaper = (before: string) => OTHER_PAPER.test(before.split(/(?<!\bway )\b(?:invoice|inv|bill)\b/i).at(-1)!)
+const DATES = /\b\d{1,2}(?:st|nd|rd|th)?[-/.,\s]+(?:[a-z]{3,9}|0?[1-9]|1[0-2])[-/.,\s]+(?:20)?\d{2}\b|\b20\d{2}-\d{2}-\d{2}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*\d{1,2}(?:st|nd|rd|th)?[,\s]+20\d{2}\b/gi
+
+/** An invoice number such as KTS-2031, 26-27/0966, 47 or "ASP 2031". Not a date, and not the number of something else. */
+function numberIn(text: string): string | null {
+  const own = text.replace(DATES, ' ').split(/\b(?:p\.?\s?o\b|purchase|order|date|dated|due|gstin|ifsc|a\/c|account|phone|tel|e-?way|ack|irn)/i)[0].trim()
+  return own.match(/^[A-Z]{2,5} \d{2,}\b/i)?.[0] ?? own.match(/(?<![\w/-])(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]+\b/i)?.[0] ?? null
 }
 
 const TAX_WORD = String.raw`(?:all\s+)?(?:applicable\s+)?(?:\d+\s?%\s+)?(?:[cis]?gst|tax(?:es)?|vat)\b`
@@ -66,86 +57,9 @@ export function taxWording(text: string): boolean | null {
   return included === EXCLUDED.test(text) ? null : included
 }
 
-function closestUnit(text: string): string | null {
-  const t = text.toLowerCase().replace(/[^a-z]/g, '')
-  if (!t) return null
-  if (UNITS.includes(t) || LOT.test(t)) return t
-  // One wrong letter is common in OCR, for example "pes" for "pcs".
-  return UNITS.find((u) => u.length >= 3 && u.length === t.length && [...u].filter((c, i) => c !== t[i]).length === 1) ?? null
-}
-
-// ---------------------------------------------------------------- rows
-
-/** Photos are never perfectly level. Find the tilt from how neighbouring words step up or down. */
-function tilt(words: Word[]): number {
-  const slopes: number[] = []
-  for (const a of words) {
-    const height = a.y1 - a.y0
-    const next = words.filter((b) => b.x0 >= a.x1 && b.x0 - a.x1 < height * 1.5 && Math.abs(b.y1 - a.y1) < height * 0.5).sort((p, q) => p.x0 - q.x0)[0]
-    if (next) slopes.push(((next.y0 + next.y1) / 2 - (a.y0 + a.y1) / 2) / ((next.x0 + next.x1) / 2 - (a.x0 + a.x1) / 2))
-  }
-  slopes.sort((a, b) => a - b)
-  return slopes.length > 5 ? slopes[slopes.length >> 1] : 0
-}
-
-export function toRows(pages: PageWords[]): Row[] {
-  return pages.flatMap(({ words }, page) => {
-    const slope = tilt(words)
-    const level = (w: Word) => (w.y0 + w.y1) / 2 - slope * ((w.x0 + w.x1) / 2)
-    const rows: { y: number; height: number; row: Row }[] = []
-    for (const w of [...words].sort((a, b) => level(a) - level(b))) {
-      const y = level(w), height = w.y1 - w.y0
-      const last = rows.at(-1)
-      if (last && Math.abs(y - last.y) < 0.55 * Math.max(Math.min(height, last.height), 1)) {
-        last.row.push({ ...w, page })
-        last.y += (y - last.y) / last.row.length
-      } else rows.push({ y, height, row: [{ ...w, page }] })
-    }
-    return rows.map(({ row }) => withoutRupeeSign(joinSplitNumbers(row.sort((a, b) => a.x0 - b.x0))))
-  })
-}
-
-/** OCR does not know ₹. It reads "₹ 50,000.00" as "% 50,000.00", "X 50,000.00" or "0 50,000.00", so a lone mark right in front of an amount is dropped. */
-function withoutRupeeSign(row: Row): Row {
-  const amount = /^\d{1,3}(?:,\d{2,3})*\.\d{2}$/
-  return row.flatMap((w, i) => {
-    if (w.confidence >= 100) return [w] // digital text is exact
-    if (/^[^\d\s(.,-]/.test(w.text) && amount.test(w.text.slice(1))) return [{ ...w, text: w.text.slice(1) }]
-    const next = row[i + 1], gap = next ? next.x0 - w.x1 : Infinity
-    const mark = /^(?:[^\d\s(–—-]|0+)$/.test(w.text) && next && amount.test(next.text) && gap < next.y1 - next.y0 && (!i || gap < w.x0 - row[i - 1].x1)
-    return mark ? [] : [w]
-  })
-}
-
-/** OCR sometimes reads "18,000.00" as "18,000." and "00". */
-function joinSplitNumbers(row: Row): Row {
-  const out: Row = []
-  for (const w of row) {
-    const last = out.at(-1)
-    if (last && /\d[.,]$/.test(last.text) && /^\d{2}$/.test(w.text) && w.x0 - last.x1 < w.y1 - w.y0) {
-      out[out.length - 1] = { ...last, text: last.text + w.text, x1: w.x1, y1: Math.max(last.y1, w.y1), confidence: Math.min(last.confidence, w.confidence) }
-    } else out.push(w)
-  }
-  return out
-}
-
-const textOf = (row: Word[]) => row.map((w) => w.text).join(' ')
-
-/** Words with only a normal space between them belong to the same cell. */
-function cells(row: Row, gap = 0.9): Row[] {
-  const out: Row[] = []
-  for (const w of row) {
-    const last = out.at(-1)?.at(-1)
-    if (last && w.x0 - last.x1 < gap * Math.max(last.y1 - last.y0, w.y1 - w.y0)) out.at(-1)!.push(w)
-    else out.push([w])
-  }
-  return out
-}
-
 // ---------------------------------------------------------------- the reader
 
-type Column = 'sr' | 'po' | 'hsn' | 'code' | 'item' | 'qty' | 'unit' | 'rate' | 'discount' | 'amount'
-const HEADINGS: [Column, RegExp][] = [
+const HEADINGS: [Kind, RegExp][] = [
   ['sr', /^(#|s\.?\s?no\.?|sr\.?(\s?no\.?)?|sl\.?(\s?no\.?)?)$/i],
   ['po', /^(p\.?o\.?|purchase order|order)\s*(no\.?|number|ref\.?|#)?$/i],
   ['hsn', /^(hsn|sac)(\W*(hsn|sac|code|no))*\W*$/i],
@@ -159,7 +73,7 @@ const HEADINGS: [Column, RegExp][] = [
 ]
 
 interface Heading {
-  column: Column
+  column: Kind
   x0: number
   x1: number
 }
@@ -197,14 +111,17 @@ function withoutHsn(row: Row, headings: Heading[]): Row {
   return row.filter((w) => w !== code)
 }
 
+/** "PO: PO-2026-002" under an item is not part of its name. "(exchange, PO-2026-002)" is. */
+const groupsItems = (words: Row) => sortPOs(words, 'below').billed.length > 0
+
 /** Text that sits only under the item heading, such as the second line of a description. Null for any other row. */
-function itemText(row: Row | undefined, headings: Heading[]): Row | null {
+function itemText(row: Row | undefined, headings: Heading[], numbers = false): Row | null {
   const at = headings.findIndex((h) => h.column === 'item')
   if (!row || at < 0) return null
   const from = headings[at - 1]?.x1 ?? -Infinity, to = headings[at + 1]?.x0 ?? Infinity
   const words = row.length > 1 && /^\d{1,2}[.)]?$/.test(row[0].text) && row[0].x1 <= from ? row.slice(1) : row
   const text = textOf(words)
-  return /[a-z]/i.test(text) && !findPOs(text).length && words.every((w) => w.x0 >= from && w.x1 <= to) ? words : null
+  return (numbers ? /^\d{1,4}$|[a-z]/i : /[a-z]/i).test(text) && !groupsItems(words) && words.every((w) => w.x0 >= from && w.x1 <= to) ? words : null
 }
 
 const tidy = (text: string) => text.replace(/^[\s|.,:;-]+|[\s|,:;-]+$/g, '')
@@ -214,11 +131,11 @@ const tidy = (text: string) => text.replace(/^[\s|.,:;-]+|[\s|,:;-]+$/g, '')
  * The widest gap between two items shows which text belongs to which. Smaller print under the name is a remark, not part of it.
  */
 function describe(rows: Row[], r: number, own: Row, headings: Heading[]): Row {
-  const near = (step: 1 | -1): Row[] => {
+  const near = (step: 1 | -1, taken = false): Row[] => {
     const text: Row[] = [], gaps: number[] = []
     let last = rows[r], pageEnds = true
     for (let i = r + step; rows[i]?.[0].page === rows[r][0].page; i += step) {
-      const words = itemText(rows[i], headings)
+      const words = itemText(rows[i], headings, true)
       gaps.push(Math.abs(middle(rows[i]) - middle(last)))
       if (!words) {
         pageEnds = false
@@ -229,25 +146,105 @@ function describe(rows: Row[], r: number, own: Row, headings: Heading[]): Row {
     }
     const widest = Math.max(...gaps)
     if (widest > gaps[0] * 1.2) return text.slice(0, gaps.findIndex((g) => g > widest / 1.2))
+    // The numbers stand beside the last line, and the wide gap comes right after it.
+    if (taken && gaps[0] > Math.min(...gaps) * 1.2) return []
     // Evenly spaced text belongs to the item above it, unless this is the first item on the page.
     return step === 1 || (pageEnds && !own.length) ? text : []
   }
   const above = near(-1).reverse()
   if (own.length && !above.length) return own
-  const all = [...above, ...(own.length ? [own] : []), ...near(1)]
+  const all = [...above, ...(own.length ? [own] : []), ...near(1, own.length > 0)]
   const other = all.findIndex((row) => Math.abs(textHeight(row) - textHeight(all[0])) > 0.08 * textHeight(all[0]))
   return all.slice(0, other < 0 ? all.length : other).flat()
 }
 
+/**
+ * Other readings of names that take more than one line. In one table the numbers stand beside the first line of every name, or beside the last line of every name.
+ * So a name is never put together from the text of two items. The text can also be a remark, so these readings only count when a PO line has exactly the same words.
+ */
+function otherNames(rows: Row[], items: { row: number; own: Row }[], headings: Heading[]): string[][] {
+  const text = (from: number, step: 1 | -1) => {
+    const out: Row[] = []
+    for (let i = from + step; rows[i]?.[0].page === rows[from][0].page; i += step) {
+      const words = itemText(rows[i], headings, true)
+      if (!words) break
+      out.push(words)
+    }
+    return out
+  }
+  if (!items.length) return []
+  const lastLine = text(items[0].row, -1).length > 0 && !text(items.at(-1)!.row, 1).length
+  return items.map(({ row, own }) => {
+    if (!own.length) return [] // the numbers stand between the lines of the name, which `describe` has put together
+    const more = text(row, lastLine ? -1 : 1)
+    const name = (parts: Row[]) => tidy(parts.filter((p) => p.length).map(textOf).join(' '))
+    if (lastLine) return more.length ? [name([...more.reverse(), own])] : []
+    return more.slice(0, 3).map((_, i) => name([own, ...more.slice(0, i + 1)]))
+  })
+}
+
 const CHARGE = /\b(?:freight|delivery|shipping|packing|packaging|forwarding|handling|transport(?:ation)?|courier|cartage|carriage|postage|insurance|(?:un)?loading|installation|sur-?charge|surge|charges?|fees?)\b/i
 const DISCOUNT = /\b(?:discounts?|disc|rebates?)\b/i
-const SUMMARY = new RegExp(String.raw`\b(?:sub\s?-?total|goods total|taxable|[cisu]gst|gst|vat|round|grand total|net payable|amount (?:due|payable)|balance due|total)\b|${CHARGE.source}|${DISCOUNT.source}`, 'i')
+const TAX_NAME = String.raw`(?:[cisu]gst|utgst|gst|vat|(?:integrated|central|state|union territory|goods (?:and|&) services?)\s+tax)`
+const SUMMARY = new RegExp(String.raw`\b(?:sub\s?-?total|goods total|taxable|${TAX_NAME}|round|grand total|net payable|amount (?:due|payable)|balance due|total)\b|${CHARGE.source}|${DISCOUNT.source}`, 'i')
 
 /** The whole text is only a label, such as "Less: Discount" or "Total". "Round table" and "Discount voucher" are products. */
 const ONLY_A_LABEL = /^\W*(?:less\W+)?(?:(?:trade|cash|special|bulk|volume|festive|additional|extra|item|total|grand|net)\s+)*(?:sub\s?-?total|total|taxable(?: value)?|[cisu]?gst|vat|round(?:ing)?(?:\s?off)?|discounts?|disc|rebates?)\W*(?:\d+(?:\.\d+)?\s?%?\W*)?$/i
 /** "Freight charges" or "Packing & forwarding" as a table row is a charge. "Packing tape" is a product, and installation may be on the PO. */
 const EXTRA_WORDS = new RegExp(String.raw`^(?:(?:other|extra|misc\w*|additional|fuel|service|convenience|platform|local|peak|and|cost|${CHARGE.source})[\s&+/,.:-]*)+$`, 'i')
 const isChargeRow = (description: string) => CHARGE.test(description) && EXTRA_WORDS.test(description) && !/installation/i.test(description)
+
+/** Other names for the total. "Net Amount" can also stand before the tax, so these count when there is no clearer total, or when they come after it. */
+const OTHER_TOTAL = /^\W*(?:(?:the\s+)?(?:invoice|bill|billed|net|gross|final|payable|chargeable)\s+(?:(?:bill|invoice|payable|billed)\s+)?(?:value|amount|amt)|(?:amount|amt)(?=\s*(?:\(?(?:rs\.?|inr|₹)\)?|[:=-]|after\b|with\b|\(?incl|\d|to\b))|to\s+pay|(?:(?:net|outstanding|remaining|final|total)\s+)?balance|(?:outstanding|remaining|pending|due)\s+(?:amount|amt|value)|(?:amount|amt)\s+(?:outstanding|remaining|pending|now)|(?:now\s+)?(?:payable|due))\b/i
+/** What the buyer owes from earlier invoices. It says nothing about this one, unless the buyer has paid too much before. */
+const LEDGER = /\b(?:previous|opening|old|last|current|closing|ledger)\s+(?:balance|outstanding|dues?)\b/i
+/** Amounts under the total that do not change what has to be paid. */
+const SAVED = /\btotal\s+(?:\w+\s+){0,2}(?:sav(?:ed?|ings?)|mrp|points?|volume)\b/i
+const HARMLESS = /\b(?:sav(?:ed?|ings?)|mrp|weight|wt|volume|limit|points?|exchange|conversion)\b/i
+/** Before tax, so not what has to be paid. */
+const BEFORE_TAX = new RegExp(String.raw`\b(?:before|without|excl\w*\.?|less)\s+(?:of\s+)?(?:all\s+)?(?:tax(?:es)?|${TAX_NAME})\b|\btotal\s+(?:taxable|assessable|basic)\b`, 'i')
+/** Only "Tax", with nothing that says which one. */
+const PLAIN_TAX = /^\W*(?:add\W+)?(?:output\s+)?tax(?:\s+(?:amount|amt|value))?\W*(?:\d|rs|inr|₹|$)/i
+/** "Total packages: 3", "Total quantity 8.00 pcs" and "Total 8 pcs" count things. An amount with paise is only left out behind a quantity or a weight. */
+const COUNTED = String.raw`(?:pcs|pc|pieces?|nos|units?|kgs?|kilograms?|grams?|tons?|tonnes?|mt|boxe?s?|packs?|pairs?|cans?|sets?|ltrs?|litres?|mtrs?|rolls?|bags?|cartons?|ctns?|pallets?|dozens?)\b\.?`
+const COUNT = new RegExp(String.raw`\btotal\s+(?:(?:no|nos|number)\.?\s+(?:of\s+)?)?(?:gross\s+|net\s+|billed\s+|shipped\s+)?(?:(?:quantity|qty|weight|wt|volume)\b\.?[\s:=(-]*(?:${COUNTED}\)?[\s:=-]*)?\d[\d,]*(?:\.\d+)?|(?:units?|pcs|pieces|nos|items?|lines?|packages?|packets?|pkgs?|parcels?|cartons?|ctns?|box(?:es)?|bags?|bundles?|pallets?|rolls?|pages?)\b\.?[\s:=-]*\d[\d,]*(?![\d.,]*\.\d))(?:\s*${COUNTED})?|\btotal\W*\d[\d,]*(?:\.\d+)?\s*${COUNTED}`, 'gi')
+/** An amount in a row of totals: with paise, commas or "/-". */
+const MONEY = /[.,]\d{2}\D*$|,\d{3}\D*$|,\d{2,3}\.\d+\D*$|\d\/[-=–—]+$/
+/** A label that can start a new amount in the same row: "CGST 9% 1,332.00 SGST 9% 1,332.00 Total 17,464.00". */
+const NEXT_LABEL = new RegExp(String.raw`^(?:(?:output|input|add)\W+)?(?:${TAX_NAME}|sub\s?-?total|(?:(?:grand|net|invoice|bill)\s+)?total|net\s+payable|round)\b`, 'i')
+
+function withoutCounts(row: Row): Row {
+  const text = textOf(row)
+  const counts = [...text.matchAll(COUNT)].map((m) => {
+    const end = m.index + m[0].length
+    // "Total 140 pcs  26,550.00": the word "Total" belongs to the amount as well.
+    return [m.index + (/^\W*(?:(?:rs|inr)\b\W*)?\d/i.test(text.slice(end)) ? 'total'.length : 0), end]
+  })
+  if (!counts.length) return row
+  let at = 0
+  return row.filter((w) => {
+    const from = at
+    at += w.text.length + 1
+    return !counts.some(([a, b]) => from < b && from + w.text.length > a)
+  })
+}
+
+/** One row can hold several amounts, each behind its own label. */
+function amountsIn(row: Row): Row[] {
+  const out: Row[] = []
+  let from = 0
+  for (let i = 1; i < row.length; i++) {
+    const before = row.slice(from, i).filter((w) => !/^\W+$/.test(w.text)).at(-1)
+    if (before && toNumber(before.text) !== null && !before.text.endsWith('%') && NEXT_LABEL.test(textOf(row.slice(i)))) {
+      out.push(row.slice(from, i))
+      from = i
+    }
+  }
+  return [...out, row.slice(from)].filter((part) => part.length)
+}
+
+/** "Advance received 5,000.00" under the total. "50% advance required" is a term. */
+const PAID_ROW = /^(?!.*\b(?:required|payable|terms?)\b).*?\b(?:advance|part[\s-]?payment|down[\s-]?payment|deposit|(?:amount|payments?|already)\s+(?:paid|received|made)|paid\s+to\s+date)\b|^\W*(?:less\W+)?(?:paid|received)\W+(?:rs\.?\s*|inr\s*|₹\s*)?\d/i
 
 const near = (a: number, b: number) => Math.abs(a - b) <= 1
 const sum = (values: number[]) => Math.round(values.reduce((a, b) => a + b, 0) * 100) / 100
@@ -275,12 +272,33 @@ function splitNumbers(numbers: number[], percents: number[], discountColumn: boo
   return three(discountColumn && percents.length ? (b * c * percents[0]) / 100 : 0)
 }
 
+type Line = Omit<ReadLine, 'poReference'> & { po: string | null; workedOut: boolean; own: Row; tax: number | null }
+const addsUp = (l: Line) => l.quantity !== null && l.unitPrice !== null && l.lineTotal !== null && near(l.quantity * l.unitPrice - l.lineDiscount, l.lineTotal)
+
+/** The PO number on an item's own row, and its words. In a column of PO numbers it can stand without "PO". */
+function ownPO(row: Row, headings: Heading[]): { po: string | null; words: Row } {
+  const words = poWords(row, true).flat()
+  if (words.length) return { po: sortPOs(row, 'table').billed[0] ?? null, words }
+  const column = headings.find((h) => h.column === 'po'), own = column && inColumn(row, column)
+  return own ? { po: own.pos[0], words: own.words } : { po: null, words: [] }
+}
+
+/** Reads a table row by the headings. When the arithmetic does not confirm that, by counting from the right. */
+function readLine(row: Row, headings: Heading[], table: TableColumn[]): Line | null {
+  const { po, words } = ownPO(row, headings)
+  const found = readByColumns(row.filter((w) => !words.includes(w)), table)
+  const byColumn = found && { ...found, po, own: found.item, description: tidy(textOf(found.item)) }
+  if (byColumn && found.proven) return byColumn
+  const counted = countFromRight(row, headings)
+  return byColumn && !(counted && addsUp(counted)) ? byColumn : counted
+}
+
 /** Reads one table row from the right: amount, discount, rate, quantity. */
-function readLine(row: Row, headings: Heading[]): (Omit<ReadLine, 'poReference'> & { po: string | null; workedOut: boolean; own: Row }) | null {
+function countFromRight(row: Row, headings: Heading[]): Line | null {
   const columns = headings.map((h) => h.column)
-  let words = withoutHsn(row, headings).filter((w) => !/^[|[\]_–—-]+$/.test(w.text) && !/^(rs\.?|inr|₹)$/i.test(w.text))
-  const po = findPOs(textOf(words))[0] ?? null
-  if (po) words = words.filter((w) => !findPOs(w.text).length)
+  let words = withoutHsn(row, headings).filter((w) => !/^[|[\]_–—-]+$/.test(w.text) && !/^(rs\.?|inr|[₹$€£¥])$/i.test(w.text))
+  const { po, words: ofPO } = ownPO(row, headings)
+  words = words.filter((w) => !ofPO.includes(w))
   const numbers: { value: number; at: number }[] = []
   const percents: number[] = []
   let unit: string | null = null, unitAt = -1
@@ -322,7 +340,7 @@ function readLine(row: Row, headings: Heading[]): (Omit<ReadLine, 'poReference'>
   const itemCode = columns.includes('code') && left.length > 1 && /\d/.test(left[0].text) ? left[0].text : null
   if (itemCode) left = left.slice(1)
   const description = tidy(textOf(left))
-  return { po, own: left, itemCode, description, quantity, unit: unit && closestUnit(unit), unitPrice, lineDiscount: discount, lineTotal: amount, workedOut }
+  return { po, own: left, itemCode, description, quantity, unit: unit && closestUnit(unit), unitPrice, lineDiscount: discount, lineTotal: amount, workedOut, tax: null }
 }
 
 export function parseInvoice(pages: PageWords[]): ReadInvoice {
@@ -338,9 +356,16 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   }
 
   /** The value printed after a label on the same row, or directly underneath it. */
-  function labelled(label: RegExp, value: RegExp): { text: string; words: Token[] } | null {
+  function labelled(label: RegExp, value: RegExp | ((text: string) => string | null), skip?: (before: string) => boolean): Found | null {
+    const find = (text: string) => (typeof value === 'function' ? value(text) : text.match(value)?.[0])
     for (let r = 0; r < rows.length; r++) {
-      const m = texts[r].match(label)
+      // What stands in front of the label in the same cell can show that it belongs to something else.
+      const m = [...texts[r].matchAll(new RegExp(label.source, `${label.flags}g`))].find((x) => {
+        if (!skip) return true
+        let at = 0
+        const cell = cells(rows[r]).map((c) => ({ from: at, to: (at += textOf(c).length + 1) })).find((c) => c.to > x.index)!
+        return !skip(texts[r].slice(cell.from, x.index))
+      })
       if (!m) continue
       const start = m.index! + m[0].length
       let at = 0
@@ -351,18 +376,18 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
       })
       const after = placed.filter((p) => p.to > start).map((p) => p.w)
       const cell = cells(after)[0] ?? []
-      const same = (textOf(cell).match(value) ?? textOf(after).match(value))?.[0]
+      const same = find(textOf(cell)) ?? find(textOf(after))
       if (same) return { text: same, words: after.filter((w) => same.includes(w.text) || w.text.includes(same)) }
       // Only the words of this label. "Invoice number" and "Invoice date" are often side by side.
       const labelWords = placed.filter((p) => p.from < start && p.to > m.index!).map((p) => p.w)
       const [x0, x1] = [Math.min(...labelWords.map((w) => w.x0)), Math.max(...labelWords.map((w) => w.x1))]
       const under = cells(rows[r + 1] ?? []).find((c) => c[0].x0 < x1 && c.at(-1)!.x1 > x0)
-      const below = under && textOf(under).match(value)?.[0]
+      const below = under && find(textOf(under))
       if (under && below) return { text: below, words: under }
     }
     return null
   }
-  const keep = (label: string, found: ReturnType<typeof labelled>) => {
+  const keep = (label: string, found: Found | null | undefined) => {
     if (!found) return null
     mark(label, found.words)
     if (Math.min(...found.words.map((w) => w.confidence)) < 55) unsure.push(label.toLowerCase())
@@ -370,48 +395,37 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   }
 
   // Header fields
-  const invoiceNumber = keep('Invoice number', labelled(/\b(?:invoice|inv|bill)\s*(?:no|number|num|#)?\s*[.:#]*\s*(?=\S*\d|$)|\b(?:invoice|bill)\s+(?:no|number)\b\s*[.:]*/i, /\b(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{2,}\b/i))
-  const dateValue = /\d{1,2}(?:st|nd|rd|th)?[\s\-/.,]+(?:[A-Za-z]{3,9}|\d{1,2})[\s\-/.,]+\d{4}|\d{4}-\d{2}-\d{2}/
-  const invoiceDate = toDate(keep('Invoice date', labelled(/\b(?:invoice|bill)\s*date\b\s*[:.]*/i, dateValue) ?? labelled(/(?<!due |delivery |order |po )\bdated?\b\s*[:.]*/i, dateValue)) ?? '')
-  const bankAccount = keep('Bank account', labelled(/\b(?:account|a\/?c)\s*(?:no|number|num)\b\s*[.:]*/i, /\d{9,18}/) ?? labelled(/\b(?:account|a\/?c)\b\s*[.:#-]*\s*(?=\d{9})/i, /\d{9,18}/))
-  const bankIfsc = keep('IFSC', labelled(/\bifsc\b(?:\s*code)?\s*[.:]*/i, /\b[A-Z]{4}[0O][A-Z0-9]{6}\b/i))?.toUpperCase().replace(/^([A-Z]{4})O/, '$10') ?? null
+  const invoiceNumber = keep('Invoice number', labelled(NUMBER_LABEL, numberIn) ?? labelled(LOOSE_NUMBER_LABEL, numberIn))
+  const invoiceDate = toDate(keep('Invoice date', DATE_LABELS.reduce<Found | null>((found, label) => found ?? labelled(label, dateIn, ofOtherPaper), null)) ?? '')
+  const bank = bankDetails(rows)
+  const bankAccounts = bank.accounts.map((f) => keep('Bank account', f)!), bankIfscs = bank.ifscs.map((f) => keep('IFSC', f)!)
 
-  let vendorGstin: string | null = null
-  for (const word of rows.flat()) {
-    const gstin = toGstin(word.text.replace(/^GSTIN[:.]*/i, ''))
-    if (gstin && gstin !== BUYER.gstin) {
-      vendorGstin = gstin
-      mark('Vendor GSTIN', [word])
-      break
-    }
-  }
-  const billTo = texts.findIndex((t) => /\b(bill(ed)?|invoice|ship)\b.*\bto\b|^customer$/i.test(t))
-  const top = rows.slice(0, billTo > 0 ? billTo : 8).flatMap((row) => cells(row, 1.6))
-  // "Seller: ...", "Beneficiary: ..." or "For ..." in front of a name.
-  const before = /^(?:(?:(?:sold|issued|supplied) by|(?:seller|supplier|vendor|company|beneficiary|account|a\/?c)(?: (?:name|holder))?|from|name)\s*[:-]\s*|(?:sold by|issued by|for|from)\s+)/i
-  const companyIn = (cell: Row) => {
-    const name = textOf(cell).replace(before, '')
-    return /\b(pvt|private|ltd|limited|llp|inc|company|co|enterprises|traders|stores|works|supplies)\b\.?$/i.test(name) && !sameCompany(name, BUYER.name) ? name : null
-  }
-  // With no name at the top, for example because it is part of a logo, the payment details and the signature still say who is billing.
-  const nameCell = top.find((c) => companyIn(c)) ?? rows.flatMap((row) => cells(row, 1.6)).find((c) => before.test(textOf(c)) && companyIn(c))
-  const vendorName = nameCell ? companyIn(nameCell) : null
-  if (nameCell) mark('Vendor', nameCell)
-
+  const gstins = rows.flat().flatMap((word) => {
+    const value = toGstin(word.text.replace(/^GSTIN[:.]*/i, ''))
+    return value ? [{ value, word }] : []
+  })
+  const vendorTax = gstins.find((g) => g.value !== BUYER.gstin)
+  const vendorGstin = vendorTax?.value ?? null
+  if (vendorTax) mark('Vendor GSTIN', [vendorTax.word])
   // The table
-  const headerAt = rows.findIndex((row) => isHeader(headingsOf(row)))
-  const headings = headerAt >= 0 ? headingsOf(rows[headerAt]) : []
+  const table = findTable(rows)
+  const headerAt = table?.at ?? rows.findIndex((row) => isHeader(headingsOf(row)))
+  const headings = table ? table.columns.map(({ kind, x0, x1 }): Heading => ({ column: kind, x0, x1 })) : headerAt >= 0 ? headingsOf(rows[headerAt]) : []
+  const headingTexts = table ? texts.slice(table.at, table.end + 1) : []
+  const vendor = vendorName(rows, rows[headerAt])
+  mark('Vendor', vendor.words)
   const lines: ReadLine[] = []
   const charges: Amount[] = [], taxes: Amount[] = []
   const amountCells: Token[] = []
   const workedOut: string[] = []
   let currentPO: string | null = null
-  let tableEnd = headerAt >= 0 ? headerAt + 1 : 0
+  let tableEnd = table ? table.end + 1 : headerAt >= 0 ? headerAt + 1 : 0
+  const lineTaxes: (number | null)[] = [], places: { row: number; own: Row }[] = []
   for (let r = tableEnd; r < rows.length; r++) {
     const text = texts[r]
-    if (headerAt >= 0 && isHeader(headingsOf(rows[r]))) continue // the header repeats on the next page
+    if (headingTexts.includes(text) || (headerAt >= 0 && isHeader(headingsOf(rows[r])))) continue // the header repeats on the next page
     if (itemText(rows[r], headings)) continue // part of an item's description, never an amount
-    let line = readLine(rows[r], headings)
+    let line = readLine(rows[r], headings, table?.columns ?? [])
     let name: Row = []
     if (line && headerAt >= 0 && line.quantity !== null) name = describe(rows, r, line.own, headings)
     // The heading could not be read, and all that stands beside the numbers is a code. The name is then the text above or below, left of that code.
@@ -427,14 +441,21 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     }
     if (lines.length && SUMMARY.test(text) && !(line && proven && !ONLY_A_LABEL.test(line.description))) break
     if (line && (headerAt >= 0 || proven)) {
-      const { po, workedOut: guessed, own: _own, ...rest } = line
+      const { po, workedOut: guessed, own, tax, ...rest } = line
       if (guessed) workedOut.push(`The quantity of "${line.description}" was not readable. The amount divided by the price gives ${line.quantity}`)
-      lines.push({ poReference: po ?? currentPO, ...rest })
+      lines.push({ poReference: po ?? currentPO, ...rest})
+      places.push({ row: r, own })
+      lineTaxes.push(tax)
       mark(`Line ${lines.length}`, [...rows[r], ...name])
       amountCells.push(rows[r].findLast((w) => toNumber(w.text) !== null)!)
       tableEnd = r + 1
-    } else if (findPOs(text).length && (headerAt >= 0 || lines.length)) currentPO = findPOs(text)[0]
+    } else if (headerAt >= 0 || lines.length) currentPO = sortPOs(rows[r], 'table').billed[0] ?? currentPO
   }
+
+  otherNames(rows, places, headings).forEach((names, i) => {
+    const others = names.filter((n) => n !== lines[i].description)
+    if (others.length) lines[i].otherNames = others
+  })
 
   // Everything under the table
   const amountIn = (row: Row): number | null => {
@@ -443,44 +464,81 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     return values.at(-1) ?? null
   }
   /** Sentences mention tax and totals too: "Both GST registrations are in Karnataka (state code 29)". An amount has paise or commas, or sits where amounts are. */
-  const looksLikeMoney = (row: Row, amount: number) => row.some((w) => toNumber(w.text) === amount && /[.,]\d{2}\D*$|,\d{3}\D*$/.test(w.text))
+  const looksLikeMoney = (row: Row, amount: number) => row.some((w) => toNumber(w.text) === amount && MONEY.test(w.text))
   /** A real discount or charge ends its row, under the Amount column. "Delivery within 7 days" and "Insurance policy 4451" do not. */
   const inAmountColumn = (row: Row): boolean => {
     const cell = row.filter((w) => !/^(\W+|only|inr|rs\.?|cr|dr)$/i.test(w.text)).at(-1)
-    if (!cell || toNumber(cell.text) === null || toDate(textOf(row))) return false
+    // The year of a date can stand there too. "Advance received on 22 Dec 2026  5,000.00" ends with an amount, not with the date.
+    if (!cell || toNumber(cell.text) === null || endsWithDate(textOf(row))) return false
     const slack = pages[cell.page].width * 0.05
     return !amountCells.length || (cell.x1 > Math.min(...amountCells.map((w) => w.x0)) - slack && cell.x0 < Math.max(...amountCells.map((w) => w.x1)) + slack)
   }
-  const discounts: number[] = []
+  const discounts: number[] = [], paid: number[] = []
   let subtotal: number | null = null, total: number | null = null, allTax: Amount | null = null
-  for (let r = tableEnd; r < rows.length; r++) {
+  const summary = taxSummaryRows(rows, tableEnd)
+  let otherTotal: { amount: number; row: Row; at: number } | null = null, totalAt = -1
+  const unknown: (Amount & { at: number; inSentence?: boolean })[] = []
+  const useTotal = (amount: number, row: Row, at: number) => {
+    if (total !== amount) totalAt = at
+    total = amount
+    boxes.splice(0, boxes.length, ...boxes.filter((b) => b.label !== 'Total'))
+    mark('Total', row.filter((w) => toNumber(w.text) === amount))
+  }
+  const readAmount = (row: Row, at: number) => {
     // A remark such as "All prices include GST." can share the row with "Total". The label nearest the amount is the one that counts.
-    const own = cells(rows[r], 3).findLast((c) => SUMMARY.test(textOf(c)))
-    const text = own ? textOf(rows[r].slice(rows[r].indexOf(own[0]))) : texts[r]
+    const own = cells(row, 3).findLast((c) => SUMMARY.test(textOf(c)))
+    const text = own ? textOf(row.slice(row.indexOf(own[0]))) : textOf(row)
+    const amount = amountIn(row)
+    if (amount === null || BEFORE_TAX.test(text) || SAVED.test(text)) return // what comes before the tax is checked by adding up
+    const last = row.filter((w) => !/^\W*(?:only|inr|rupees|rs|cr|dr)?\W*$/i.test(w.text)).at(-1)
+    const isAmount = looksLikeMoney(row, amount) || (!!last && toNumber(last.text) === amount) // not "Total due within 30 days"
     const m = text.match(SUMMARY)
-    const amount = m && amountIn(rows[r])
-    if (!m || amount === null) continue
-    const label = text.slice(CHARGE.test(m[0]) ? 0 : m.index).replace(/\s+(?:rs\.?|inr|₹)?\s*[-(]?\d[\d,.]*\)?$/i, '').replace(/\b(rs\.?|inr)$/i, '').trim()
-    if (/sub|goods/i.test(m[0])) subtotal = amount
-    else if (/taxable|round/i.test(m[0])) continue // checked by adding up, so not needed here
+    const note = () => {
+      const words = textOf(row).replace(/[\s:.-]*(?:(?:rs|inr)\b\.?|₹)?\s*[-(]?\d[\d,.]*(?:\/[-=]+)?\)?(?:\s*(?:only|cr|dr))?\W*$/i, '').trim()
+      if (looksLikeMoney(row, amount) && inAmountColumn(row) && /[a-z]{2}/i.test(words) && !HARMLESS.test(words)) unknown.push({ label: words, amount, at })
+    }
+    if (LEDGER.test(text)) {
+      if (amount < 0 || /\bcr\b/i.test(text) || (/current|closing/i.test(text) && total !== null && amount < total - 1)) note()
+      return
+    }
+    const other = OTHER_TOTAL.test(text) && !DISCOUNT.test(text)
+    if (other && (!m || /gst|vat|tax/i.test(m[0]))) {
+      if (!isAmount) return
+      if (total !== null && inAmountColumn(row)) useTotal(amount, row, at) // below the total, such as "Balance": this is what has to be paid
+      else otherTotal = { amount, row, at }
+      return
+    }
+    if (!m) {
+      if (PLAIN_TAX.test(text) && isAmount && inAmountColumn(row)) allTax ??= { label: 'Tax', amount }
+      else note()
+      return
+    }
+    const label = text.slice(CHARGE.test(m[0]) ? 0 : m.index).replace(/\s+(?:rs\.?|inr|₹)?\s*[-(]?\d[\d,.]*(?:\/[-=]+)?\)?$/i, '').replace(/\b(rs\.?|inr)$/i, '').trim()
+    if (/sub|goods total/i.test(m[0])) subtotal = amount
+    else if (/taxable|round/i.test(m[0])) return // checked by adding up, so not needed here
     else if (DISCOUNT.test(m[0]) || /\btotal\s+(?!after|before|less|incl|net)(?:\w+\s+)?(?:discounts?|disc|rebates?)\b/i.test(text)) {
       // "Amount after discount" is a running total, not a discount.
-      if (inAmountColumn(rows[r]) && !/\b(?:after|before)\s+(?:\w+\s+)?(?:discounts?|disc|rebates?)\b/i.test(text)) discounts.push(Math.abs(amount))
-    }
-    else if (/gst|vat/i.test(m[0]) && !/\bamount\s*\(?incl/i.test(text)) {
-      if (looksLikeMoney(rows[r], amount) || inAmountColumn(rows[r])) taxes.push({ label, amount })
-    } else if (/^total\s+(?:[cisu]?gst|tax(?:es)?|vat)\b(?!\s*\(?(?:incl|invoice))/i.test(text.slice(m.index))) {
-      if (looksLikeMoney(rows[r], amount) || inAmountColumn(rows[r])) allTax = { label, amount } // CGST and SGST added up
-    } else if (/total|payable|due|gst|vat/i.test(m[0])) { // "Amount incl. GST" is a total too
-      const last = rows[r].filter((w) => !/^\W*(?:only|inr|rupees|rs|cr|dr)?\W*$/i.test(w.text)).at(-1)
-      if (!looksLikeMoney(rows[r], amount) && (!last || toNumber(last.text) !== amount)) continue // "Total due within 30 days"
-      total = amount
-      boxes.splice(0, boxes.length, ...boxes.filter((b) => b.label !== 'Total'))
-      mark('Total', rows[r].filter((w) => toNumber(w.text) === amount))
-    } else if (inAmountColumn(rows[r])) charges.push({ label, amount })
+      if (inAmountColumn(row) && !/\b(?:after|before)\s+(?:\w+\s+)?(?:discounts?|disc|rebates?)\b/i.test(text)) discounts.push(Math.abs(amount))
+    } else if (/gst|vat|tax/i.test(m[0]) && !/\bamount\s*\(?incl/i.test(text)) {
+      if (looksLikeMoney(row, amount) || inAmountColumn(row)) taxes.push({ label, amount })
+    } else if (new RegExp(String.raw`^total\s+(?:${TAX_NAME}|tax(?:es)?)\b(?!\s*\(?(?:incl|invoice))`, 'i').test(text.slice(m.index))) {
+      if (looksLikeMoney(row, amount) || inAmountColumn(row)) allTax = { label, amount } // CGST and SGST added up
+    } else if (/total|payable|due|gst|vat|tax/i.test(m[0])) { // "Amount incl. GST" is a total too
+      if (isAmount) useTotal(amount, row, at)
+    } else if (inAmountColumn(row)) charges.push({ label, amount })
   }
+  for (let r = tableEnd; r < rows.length; r++) {
+    if (summary.has(r)) continue
+    if (PAID_ROW.test(texts[r]) && inAmountColumn(rows[r])) paid.push(Math.abs(amountIn(rows[r]) ?? 0))
+    else if (owed(texts[r]) && !inAmountColumn(rows[r])) unknown.push({ ...owed(texts[r])!, at: r, inSentence: true })
+    else amountsIn(withoutCounts(rows[r])).forEach((part) => readAmount(part, r))
+  }
+  const spare = otherTotal as { amount: number; row: Row; at: number } | null
+  if (total === null && spare) useTotal(spare.amount, spare.row, spare.at)
 
   if (!taxes.length && allTax) taxes.push(allTax)
+  // No tax under the table, but a column for it in the table
+  if (!taxes.length && lineTaxes.length && lineTaxes.every((t) => t !== null)) taxes.push({ label: 'GST', amount: sum(lineTaxes as number[]) })
 
   // The same discount is often printed on the item and again in the totals. It is taken off once, if that is what makes the total add up.
   const [onItems, all] = [sum(lines.map((l) => l.lineDiscount)), sum(discounts)]
@@ -488,22 +546,27 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   const fits = (d: number) => total !== null && (near(beforeDiscount - d, total) || near(beforeDiscount - d + tax, total))
   const repeated = fits(all) ? undefined : discounts.find((d) => fits(all - d) && [onItems, all - d, onItems + all - d].some((x) => near(d, x)))
   const discount = sum([all, -(repeated ?? 0)])
+  // The same amounts are often repeated under the total. Zero is nothing.
+  const goods = sum(lines.map((l) => l.lineTotal ?? 0)), explained = [0, total ?? 0, goods, goods - discount, beforeDiscount, beforeDiscount - discount, tax, ...taxes.map((t) => t.amount)]
+  const underTotal = totalAt < 0 ? [] : unknown.filter((u) => u.at > totalAt && !(u.inSentence && u.amount > total!) && !explained.some((n) => near(n, Math.abs(u.amount)))).map(({ label, amount }) => ({ label, amount }))
 
-  // PO numbers anywhere on the page. A line's own number wins, then the header.
-  const poNumbers = [...new Set([...texts.flatMap(findPOs), ...lines.flatMap((l) => l.poReference ?? [])])]
-  if (!poNumbers.length) {
-    // A PO number in a style we do not use. Keep it, so the decision can name it.
-    const other = labelled(/\b(?:p\.?\s?o\.?|purchase order)\s*(?:no|number|ref)\b\s*[.:]*/i, /\b(?=[A-Z0-9/-]*\d)[A-Z0-9][A-Z0-9/-]{3,}\b/i)
-    if (other) poNumbers.push(other.text.toUpperCase())
-  }
-  for (const row of rows) {
-    const words = row.filter((w) => findPOs(w.text).length)
-    if (words.length && !boxes.some((b) => b.label.startsWith('Line') && Math.abs(b.y - words[0].y0 / pages[words[0].page].height) < 0.01)) words.forEach((w) => mark('PO number', [w]))
-  }
+  // The PO numbers that are billed: on the lines, or behind a label. One that a sentence only mentions counts when there is nothing better.
+  const firstLine = places[0]?.row ?? Infinity
+  const partOf = (r: number) => (r < (headerAt >= 0 ? headerAt : firstLine) || !lines.length ? 'above' : r >= tableEnd || itemText(rows[r], headings) ? 'below' : 'table')
+  const found = rows.map((row, r) => sortPOs(row, partOf(r), rows[r - 1]))
+  const labels = underLabels(rows)
+  const billed = [...new Set([...found.flatMap((f) => f.billed), ...labels.flatMap((l) => l.pos), ...lines.flatMap((l) => l.poReference ?? [])])]
+  // A PO number in a style we do not use. Keep it, so the decision can name it.
+  const other = billed.length ? null : labelled(/\b(?:p\.?\s?o\.?|purchase order)\s*(?:no|number|ref)\b[\s.:]*(?:(?:&|and)\s*date\b[\s.:]*)?/i, (text) => text.match(/^\W*(?=[A-Z0-9/-]*\d)([A-Z0-9][A-Z0-9/-]{3,})\b/i)?.[1] ?? null)
+  const mentioned = [...new Set(found.flatMap((f) => f.mentioned))].filter((po) => !billed.includes(po))
+  const poNumbers = billed.length ? billed : other ? [other.text.toUpperCase()] : mentioned
+  const onLine = (words: Row) => boxes.some((b) => b.label.startsWith('Line') && b.page === words[0].page && Math.abs(b.y - words[0].y0 / pages[words[0].page].height) < 0.01)
+  for (const words of [...rows.flatMap((row) => poWords(row).filter((_, i) => poNumbers.includes(findPOs(textOf(row))[i]))), ...labels.map((l) => l.words)]) if (words.length && !onLine(words)) mark('PO number', words)
 
-  const foreign = texts.join(' ').match(/\b(USD|EUR|GBP|AED)\b/)
+  const buyer = billedTo(rows, gstins)
   return {
-    invoiceNumber, invoiceDate, currency: foreign?.[0] ?? 'INR', vendorName, vendorGstin, poNumbers,
-    bankAccount, bankIfsc, lines, subtotal, discount, charges, taxes, total, pricesIncludeTax: taxWording(texts.join('\n')), workedOut, unsure, boxes,
+    invoiceNumber, invoiceDate, currency: currencyOf(rows), vendorName: vendor.name, vendorNames: vendor.others, vendorGstin, poNumbers, mentionedPOs: mentioned.filter((po) => !poNumbers.includes(po)),
+    bankAccount: bankAccounts[0] ?? null, bankIfsc: bankIfscs[0] ?? null, bankAccounts, bankIfscs, bankUnread: bank.unread,
+    documentKind: documentKind(rows.slice(0, headerAt >= 0 ? headerAt : 12)), paidRemark: paidRemark(rows, invoiceNumber), paidAmount: sum(paid), billedTo: buyer.who, billedToName: buyer.name, lines, subtotal, discount, charges, taxes, total, underTotal, pricesIncludeTax: taxWording(texts.join('\n')), workedOut, unsure, boxes,
   }
 }

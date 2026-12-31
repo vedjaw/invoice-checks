@@ -117,6 +117,9 @@ async function received(c: Context): Promise<StepResult> {
   return { summary: `${kind} saved, ${Math.max(1, Math.round(c.file.bytes.length / 1024))} KB`, checks: ['This file has not been uploaded before'] }
 }
 
+/** Money columns hold less than 10^12. A quantity times a price that were both misread can be more, and must not stop the check. */
+const storable = (n: number | null) => (n !== null && Math.abs(n) < 1e12 ? n : null)
+
 async function read(c: Context): Promise<StepResult> {
   const { db } = c.deps
   let reading = c.saved
@@ -128,6 +131,7 @@ async function read(c: Context): Promise<StepResult> {
       return { summary: 'Could not read this file', findings: [{ rule: 'R1', result: 'HOLD', headline: 'Could not read this file', detail: e.message, next: 'Ask the vendor for a clear copy' }], stop: true }
     }
   }
+  reading = { ...reading, invoice: r.withinReason(reading.invoice) }
   const inv = (c.reading = reading.invoice)
   if (!inv.lines.length && inv.total === null && !inv.invoiceNumber) {
     return { summary: 'This does not look like an invoice', checks: reading.notes, findings: [{ rule: 'R1', result: 'HOLD', headline: 'This does not look like an invoice', detail: 'No invoice number, line items or total were found.', next: 'Check what was uploaded' }], stop: true }
@@ -135,7 +139,7 @@ async function read(c: Context): Promise<StepResult> {
   const t = r.addUp(inv)
   const net = (n: number | null) => (t.included && n !== null ? r.withoutTax(n) : n)
   c.lines = inv.lines.map((l, i) => ({
-    line_no: i + 1, po_reference: l.poReference, item_code: l.itemCode, description: l.description, quantity: l.quantity,
+    line_no: i + 1, po_reference: l.poReference, item_code: l.itemCode, description: l.description, other_names: l.otherNames, quantity: l.quantity,
     unit: l.unit, unit_price: l.unitPrice, line_discount: l.lineDiscount, line_total: l.lineTotal,
     net_price: net(l.unitPrice), net_total: net(l.lineTotal === null ? null : r.round2(l.lineTotal + l.lineDiscount)),
   }))
@@ -144,7 +148,7 @@ async function read(c: Context): Promise<StepResult> {
       `UPDATE invoices SET vendor_invoice_number=$2, clean_invoice_number=$3, invoice_date=$4, currency=$5, po_references=$6, printed_bank_account=$7,
          printed_bank_ifsc=$8, discount_total=$9, other_charges=$10, tax_total=$11, invoice_total=$12, calculated_total=$13, extracted_data=$14, prices_include_tax=$15 WHERE invoice_id=$1`,
       [c.invoiceId, inv.invoiceNumber, inv.invoiceNumber && cleanNumber(inv.invoiceNumber), inv.invoiceDate, inv.currency, inv.poNumbers, inv.bankAccount,
-        inv.bankIfsc, t.discount, t.charges, t.tax, inv.total, t.calculated, reading, t.included])
+        inv.bankIfsc, storable(t.discount), storable(t.charges), storable(t.tax), inv.total, storable(t.calculated), reading, t.included])
     for (const l of c.lines) {
       await tx.query(
         `INSERT INTO invoice_line_items (invoice_id, line_no, po_reference, item_code, description, quantity, unit_of_measure, unit_price, line_discount, line_total, net_unit_price)
@@ -152,7 +156,7 @@ async function read(c: Context): Promise<StepResult> {
         [c.invoiceId, l.line_no, l.po_reference, l.item_code, l.description, l.quantity, l.unit, l.unit_price, l.line_discount, l.line_total, l.net_price])
     }
   })
-  const findings = r.checkReading(inv)
+  const findings = [...r.checkDocument(inv), ...r.checkReading(inv)]
   return {
     summary: `${inv.invoiceNumber ?? 'No invoice number'}: ${plural(inv.lines.length, 'line')}, ${inv.total === null ? 'no total found' : money(inv.total)}`,
     checks: [...(c.saved ? ['Used the text read earlier from this file'] : reading.notes), ...(reading.invoice.workedOut ?? []), ...(findings.length ? [] : ['All key fields found'])],
@@ -164,21 +168,23 @@ async function vendorAndDuplicates(c: Context): Promise<StepResult> {
   const { db } = c.deps
   const inv = c.reading!
   const { rows } = await db.query<Vendor>(`SELECT * FROM vendors`)
-  const { vendor, how, finding } = r.findVendor(inv.vendorName, inv.vendorGstin, rows)
+  const { vendor, how, finding } = r.findVendor(inv.vendorName, inv.vendorGstin, rows, inv.vendorNames)
   if (!vendor) return { summary: 'Vendor not found', findings: [finding!], stop: true }
   c.vendor = vendor
   // An invoice in another company's name is not saved under this vendor, so it can never get in the way of their real invoices.
   await db.query(`UPDATE invoices SET vendor_id = $2 WHERE invoice_id = $1`, [c.invoiceId, finding?.rule === 'V5' ? null : vendor.vendor_id])
+  // A credit note or quotation repeats the number and amount of its invoice, which does not make either of them a duplicate.
   const others = await db.query<r.OtherInvoice>(
     `SELECT vendor_invoice_number, clean_invoice_number, invoice_date, invoice_total, status FROM invoices
-     WHERE vendor_id = $1 AND invoice_id <> $2 AND status IN ('APPROVED','PARTIALLY_APPROVED','ON_HOLD') ORDER BY invoice_id`, [vendor.vendor_id, c.invoiceId])
+     WHERE vendor_id = $1 AND invoice_id <> $2 AND status IN ('APPROVED','PARTIALLY_APPROVED','ON_HOLD')
+       AND extracted_data->'invoice'->>'documentKind' IS NULL ORDER BY invoice_id`, [vendor.vendor_id, c.invoiceId])
   const about = [...(finding ? [finding] : []), ...r.checkVendor(vendor, inv)]
-  const duplicates = r.checkDuplicates(inv, others.rows)
+  const duplicates = inv.documentKind ? [] : r.checkDuplicates(inv, others.rows)
   const checks = finding ? [] : [`Vendor is ${vendor.legal_name}, found by ${how}`]
   if (!about.length) checks.push(inv.bankAccount ? 'Bank details match our record' : 'No bank details found on the invoice')
-  if (!duplicates.length) checks.push('Not a duplicate')
+  if (!duplicates.length && !inv.documentKind) checks.push('Not a duplicate')
   const findings = [...duplicates, ...about]
-  return { summary: findings[0]?.headline ?? `${vendor.legal_name}, not a duplicate`, checks, findings, stop: duplicates.some((f) => f.result === 'REJECT') }
+  return { summary: findings[0]?.headline ?? `${vendor.legal_name}${inv.documentKind ? '' : ', not a duplicate'}`, checks, findings, stop: duplicates.some((f) => f.result === 'REJECT') }
 }
 
 async function posFound(c: Context): Promise<StepResult> {
@@ -198,6 +204,7 @@ async function posFound(c: Context): Promise<StepResult> {
     if (problem) findings.push(problem)
     else checks.push(ids[i] === p ? `${p} is open and belongs to this vendor` : `${ids[i]} used ${p ? `instead of ${p}` : 'because the invoice has no PO number'}, chosen by a person`)
   })
+  for (const p of c.reading!.mentionedPOs ?? []) checks.push(`${p} is only mentioned in a remark, so it is not used`)
   const good = c.refs.filter((x) => x.ok)
   c.poLines = await poLinesFor(db, good.map((x) => x.id))
   for (const l of c.lines) {
@@ -227,6 +234,12 @@ async function linesMatched(c: Context): Promise<StepResult> {
     const answer = c.corrections.lines?.[line.line_no]
     const chosen = candidates.find((p) => p.po_line_id === answer)
     const match = chosen ? { line, poLine: chosen, method: 'MANUAL' as const, evidence: 'Chosen by a person' } : matchByRules(line, candidates)
+    // The next line can hold the rest of the name, such as a colour. Whoever has to decide about this line sees all of it, and so does the AI.
+    const name = match && !chosen ? match.name : line.other_names?.at(-1)
+    if (name && name !== line.description) {
+      line.description = name
+      await db.query(`UPDATE invoice_line_items SET description = $3 WHERE invoice_id = $1 AND line_no = $2`, [c.invoiceId, line.line_no, name])
+    }
     if (match) c.matches.push(match)
     else if (answer === REST_OF_PO || isBundle(line)) bundled.push({ line, candidates })
     else waiting.push({ line, candidates })
@@ -408,7 +421,7 @@ async function decision(c: Context): Promise<void> {
     }
     for (const f of findings) {
       if (f.result === 'NOTE') continue
-      await tx.query(`INSERT INTO exceptions (invoice_id, po_reference, line_no, rule_id, description, amount_at_issue) VALUES ($1,$2,$3,$4,$5,$6)`, [c.invoiceId, f.po || null, f.line ?? null, f.rule, f.detail, f.amount ?? null])
+      await tx.query(`INSERT INTO exceptions (invoice_id, po_reference, line_no, rule_id, description, amount_at_issue) VALUES ($1,$2,$3,$4,$5,$6)`, [c.invoiceId, f.po || null, f.line ?? null, f.rule, f.detail, storable(f.amount ?? null)])
     }
     if (d.parts.length > 1) for (const p of d.parts) await audit(tx, c.invoiceId, `PO_${p.status}`, `${p.po || 'No PO number'}: ${p.headline}`)
     await audit(tx, c.invoiceId, d.decision, d.headline)
@@ -498,7 +511,7 @@ export async function rejectHeld(db: PGlite, invoiceId: number): Promise<void> {
 }
 
 async function failRun(db: PGlite, runId: number, reason: string): Promise<void> {
-  const d: Decision = { decision: 'ON_HOLD', headline: 'The check did not finish', reasons: [reason], notes: [], next: 'Check this invoice again', parts: [] }
+  const d: Decision = { decision: 'ON_HOLD', headline: 'The check did not finish', reasons: [reason], notes: [], next: 'Check this invoice again. If it happens twice, check it by hand', parts: [] }
   await db.transaction(async (tx) => {
     const { rows } = await tx.query<{ invoice_id: number }>(`UPDATE runs SET status = 'FAILED', decision = $2, finished_at = now() WHERE run_id = $1 AND status = 'RUNNING' RETURNING invoice_id`, [runId, d])
     if (!rows.length) return // it had already finished, so its decision stands

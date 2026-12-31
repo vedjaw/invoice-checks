@@ -4,3 +4,9 @@ public/ocr/
 public/pdf/
 .DS_Store
 .env*
+
+# Invoices drawn by npm run corpus
+tests/corpus/out/
+
+# Files the test runner writes
+.vitest/

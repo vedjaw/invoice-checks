@@ -21,6 +21,8 @@ export interface InvoiceLine {
   po_reference: string | null
   item_code: string | null
   description: string
+  /** The name together with the text on the next lines, shortest first. */
+  other_names?: string[]
   quantity: number | null
   unit: string | null
   unit_price: number | null
@@ -37,6 +39,8 @@ export interface Match {
   poLine: POLine | null
   method: MatchMethod | null
   evidence: string
+  /** The name that matched, when it takes more than one line on the invoice. */
+  name?: string
   /** Set when a person confirmed that one invoice line covers several PO lines. `poLine` is then empty. */
   bundle?: Use[]
 }
@@ -95,6 +99,10 @@ export function matchByRules(line: InvoiceLine, candidates: POLine[]): Match | n
   }
   const words = only((c) => cleanText(c.description) === cleanText(line.description))
   if (words) return { line, poLine: words, method: 'SAME_WORDS', evidence: 'Same words once case, order and short forms are ignored' }
+  // A name on two lines, or a name with a remark under it. Only the exact words of one PO line count.
+  const other = (c: POLine) => line.other_names?.find((n) => cleanText(n) === cleanText(c.description))
+  const exact = only((c) => other(c) !== undefined)
+  if (exact) return { line, poLine: exact, method: 'SAME_WORDS', name: other(exact), evidence: 'Same words, with the name on more than one line' }
   const model = only((c) => sharedModel(c.description, line.description) !== undefined)
   if (model) return { line, poLine: model, method: 'MODEL_NUMBER', evidence: `Same model number ${sharedModel(model.description, line.description)}` }
   return null

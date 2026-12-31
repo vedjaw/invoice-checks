@@ -6,6 +6,7 @@
     "assets": "node tools/copy-assets.mjs",
     "dev": "npm run assets && vite",
     "test": "vitest run",
+    "corpus": "vitest run --config tests/corpus/vitest.config.ts",
     "build": "npm run assets && tsc --noEmit && vite build"
   },
   "dependencies": {

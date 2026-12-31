@@ -1,6 +1,9 @@
 /** Limits the checks use. Change them here and nowhere else. */
 export const RULES = {
+  maxAmount: 1e10, // ₹1,000 crore. Anything larger was misread, for example a phone number read as a price
+  maxQuantity: 1e7,
   pricePct: 2, // a line price may be up to 2% over the PO
+  lowPricePct: 50, // a line price this far under the PO is probably another item, or priced per another unit
   priceInvoiceCap: 1000, // small price increases together, per invoice, in rupees
   chargesPct: 5, // freight and other charges, as a share of goods
   chargesCap: 5000,

@@ -1,7 +1,8 @@
 /** Every check, as plain functions: values in, findings out. No AI and no database. */
 import { sameCompany } from '../company'
-import { RULES } from '../config'
-import type { ReadInvoice } from '../read/types'
+import { BUYER, RULES } from '../config'
+import { isDate } from '../read/parse'
+import type { Amount, ReadInvoice } from '../read/types'
 import { cleanNumber, cleanUnit, usesOf, type InvoiceLine, type Match, type POLine, type Use } from './matching'
 
 export type Result = 'HOLD' | 'REJECT' | 'NOTE'
@@ -39,11 +40,29 @@ const near = (a: number, b: number) => Math.abs(a - b) <= RULES.rounding + 1e-9
 
 // ---------------------------------------------------------------- reading
 
+/** A phone number read as a price, or 31 November. No invoice has these and the database cannot hold them, so they count as not readable. */
+export function withinReason(inv: ReadInvoice): ReadInvoice {
+  const unsure = new Set(inv.unsure)
+  const fits = <T extends number | null>(n: T, most: number, what: string): T | null => {
+    if (n === null || Math.abs(n) < most) return n
+    unsure.add(what)
+    return null
+  }
+  const amounts = (all: Amount[]) => all.map((a) => ({ ...a, amount: fits(a.amount, RULES.maxAmount, a.label) ?? RULES.maxAmount }))
+  const lines = inv.lines.map((l, i) => ({
+    ...l, quantity: fits(l.quantity, RULES.maxQuantity, `quantity of line ${i + 1}`), unitPrice: fits(l.unitPrice, RULES.maxAmount, `price of line ${i + 1}`),
+    lineDiscount: fits(l.lineDiscount, RULES.maxAmount, `discount of line ${i + 1}`) ?? 0, lineTotal: fits(l.lineTotal, RULES.maxAmount, `total of line ${i + 1}`),
+  }))
+  const total = fits(inv.total, RULES.maxAmount, 'total'), discount = fits(inv.discount, RULES.maxAmount, 'discount') ?? 0
+  const invoiceDate = inv.invoiceDate && isDate(inv.invoiceDate) ? inv.invoiceDate : null
+  return { ...inv, lines, total, discount, invoiceDate, charges: amounts(inv.charges), taxes: amounts(inv.taxes), unsure: [...unsure] }
+}
+
 export function checkReading(inv: ReadInvoice): Finding[] {
   const found: Finding[] = []
-  const missing = [!inv.invoiceNumber && 'invoice number', !inv.invoiceDate && 'invoice date', inv.total === null && 'total', !inv.lines.length && 'line items'].filter(Boolean)
+  const missing = [!inv.invoiceNumber && !inv.documentKind && 'invoice number', !inv.invoiceDate && 'invoice date', inv.total === null && 'total', !inv.lines.length && 'line items'].filter(Boolean)
   if (missing.length) {
-    found.push({ rule: 'R2', result: 'HOLD', headline: `Missing ${missing.join(' and ')}`, detail: `Could not find: ${missing.join(', ')}.`, next: 'Check the document, or ask the vendor for a clearer copy' })
+    found.push({ rule: 'R2', result: 'HOLD', headline: `Missing ${missing.join(' and ')}`, detail: `No usable value was found for: ${missing.join(', ')}.`, next: 'Check the document, or ask the vendor for a clearer copy' })
   }
   if (inv.unsure.length) {
     found.push({ rule: 'R3', result: 'HOLD', headline: 'Some values are hard to read', detail: `The text recognition was not sure about: ${inv.unsure.join(', ')}.`, next: 'Check these values against the document' })
@@ -51,15 +70,40 @@ export function checkReading(inv: ReadInvoice): Finding[] {
   return found
 }
 
+/** Is this an invoice at all, is it still to be paid, and is it ours to pay? */
+export function checkDocument(inv: ReadInvoice): Finding[] {
+  const found: Finding[] = []
+  if (inv.documentKind) {
+    const kind = `${/^[aeiou]/.test(inv.documentKind) ? 'an' : 'a'} ${inv.documentKind}`
+    const credit = inv.documentKind === 'credit note'
+    found.push({
+      rule: 'R4', result: 'HOLD', headline: `This is ${kind}, not an invoice`, amount: inv.total ?? undefined,
+      detail: credit ? 'The title says credit note. The vendor owes this amount to us, so it must not be paid.' : `The title says ${inv.documentKind}. Only a tax invoice can be paid.`,
+      next: credit ? 'Set it off against the invoice it belongs to' : 'Ask the vendor for the tax invoice',
+    })
+  }
+  if (inv.paidRemark || inv.paidAmount) {
+    const says = [inv.paidRemark && `It says "${inv.paidRemark}".`, inv.paidAmount && `${money(inv.paidAmount)} is shown as paid.`].filter(Boolean).join(' ')
+    found.push({ rule: 'R5', result: 'HOLD', headline: 'This may already be paid', detail: `${says} Paying the full total would pay twice.`, next: 'Check earlier payments to this vendor', amount: inv.paidAmount || (inv.total ?? undefined) })
+  }
+  if (inv.billedTo === 'OTHER') {
+    found.push({ rule: 'R6', result: 'HOLD', headline: 'Billed to another company', detail: `The invoice is billed to ${inv.billedToName ?? 'someone else'}, not to ${BUYER.name}.`, next: 'Send it back to the vendor', amount: inv.total ?? undefined })
+  } else if (inv.billedTo === 'NOT_FOUND') {
+    found.push({ rule: 'R6', result: 'HOLD', headline: 'Our name is not on the invoice', detail: `Neither ${BUYER.name} nor our tax number was found, so it is not clear who this is billed to.`, next: 'Check who the invoice is addressed to', amount: inv.total ?? undefined })
+  }
+  return found
+}
+
 // ---------------------------------------------------------------- vendor
 
 /** The tax number finds the vendor and the name has to agree. Tax numbers are printed on every invoice, so one alone proves nothing. */
-export function findVendor(name: string | null, gstin: string | null, vendors: Vendor[]): { vendor: Vendor | null; how: string; finding?: Finding } {
+export function findVendor(name: string | null, gstin: string | null, vendors: Vendor[], alsoRead: string[] = []): { vendor: Vendor | null; how: string; finding?: Finding } {
   const byTax = gstin && vendors.find((v) => v.gstin === gstin)
-  if (byTax && !name) {
+  const agrees = byTax && [name, ...alsoRead].some((n) => n && sameCompany(n, byTax.legal_name))
+  if (byTax && !agrees && !name) {
     return { vendor: byTax, how: '', finding: { rule: 'V6', result: 'HOLD', headline: 'Vendor name could not be read', detail: `Tax number ${gstin} belongs to ${byTax.legal_name}, but no company name could be read on the invoice to confirm it.`, next: 'Check who sent the invoice' } }
   }
-  if (byTax && !sameCompany(name!, byTax.legal_name)) {
+  if (byTax && !agrees) {
     return {
       vendor: byTax, how: '',
       finding: {
@@ -85,14 +129,17 @@ export function checkVendor(vendor: Vendor, inv: ReadInvoice): Finding[] {
     found.push({ rule: 'V2', result: 'HOLD', headline: `Vendor is ${status}`, detail: `${vendor.legal_name} is marked ${status}.`, next: 'Check with procurement' })
   }
   const differs = (printed: string | null, ours: string) => printed !== null && cleanNumber(printed) !== cleanNumber(ours)
-  if (differs(inv.bankAccount, vendor.bank_account) || differs(inv.bankIfsc, vendor.bank_ifsc)) {
+  const unread = inv.bankUnread ?? (inv.bankIfsc && !inv.bankAccount ? ['account number'] : [])
+  // Every account counts. A new one is sometimes printed below the old one.
+  const accounts = [inv.bankAccount, ...(inv.bankAccounts ?? [])], ifscs = [inv.bankIfsc, ...(inv.bankIfscs ?? [])]
+  if (accounts.some((x) => differs(x, vendor.bank_account)) || ifscs.some((x) => differs(x, vendor.bank_ifsc))) {
     found.push({
       rule: 'V4', result: 'HOLD', headline: 'Bank details have changed', amount: inv.total ?? undefined,
-      detail: 'The bank details on the invoice are not the ones on our vendor record. This is a common fraud pattern.',
+      detail: `${new Set(accounts.filter(Boolean)).size > 1 ? 'The invoice prints more than one bank account, and not all of them are' : 'The bank details on the invoice are not the ones'} on our vendor record. This is a common fraud pattern.`,
       next: `Call the vendor on the number we already have (${vendor.contact_phone}), not one printed on the invoice`,
     })
-  } else if (inv.bankIfsc && !inv.bankAccount) {
-    found.push({ rule: 'V4', result: 'HOLD', headline: 'Bank account number could not be read', detail: 'The invoice shows bank details, but no account number could be read, so it cannot be compared with our vendor record.', next: 'Compare the account number on the document with our vendor record' })
+  } else if (unread.length) {
+    found.push({ rule: 'V7', result: 'HOLD', headline: unread.includes('account number') ? 'Bank account number could not be read' : 'IFSC could not be read', detail: `The invoice shows bank details, but the ${unread.join(' and ')} could not be read, so it cannot be compared with our vendor record.`, next: 'Compare the bank details on the document with our vendor record' })
   }
   return found
 }
@@ -105,6 +152,32 @@ export interface OtherInvoice {
   invoice_date: string | null
   invoice_total: number | null
   status: string
+}
+
+const YEARS = /(?<!\d)(?:20)?(\d{2})\s?[-/]\s?(?:20)?(\d{2})(?!\d)/
+const REVISION = /^(?:(?:R|REV|REVISED|V|COPY|DUP|DUPLICATE|AMENDED)\d?|[A-Z])$/
+
+/** The letters and digits of an invoice number, one by one, with its financial year (26-27) taken out. Letters that look like digits are read as digits. */
+function numberParts(text: string): { parts: string[]; year: string | null } {
+  const m = text.match(YEARS)
+  const year = m && Number(m[2]) === Number(m[1]) + 1 ? m : null
+  const rest = year ? text.replace(year[0], ' ') : text
+  const parts = (rest.toUpperCase().match(/[A-Z0-9]+/g) ?? []).flatMap((p, i) => {
+    const m = i && REVISION.test(p) ? null : p.match(/^([A-Z]*?)(\d[\dOIL]*)([A-Z]+\d?)?$/)
+    return m ? [m[1], m[2].replace(/O/g, '0').replace(/[IL]/g, '1'), m[3]].filter(Boolean) : [p]
+  })
+  return { parts, year: year && year[1] }
+}
+
+/** KTS-4001 and KTS-4001-R1, KTS-4001/26-27 or KTS-4OO1. "revised" is a copy that replaces the first, so its amount may differ. */
+export function nearNumber(a: string, b: string): 'same' | 'revised' | null {
+  const [x, y] = [numberParts(a), numberParts(b)]
+  if (x.year && y.year && x.year !== y.year) return null // the series starts again every year
+  const [short, long] = x.parts.length <= y.parts.length ? [x.parts, y.parts] : [y.parts, x.parts]
+  if (!short.some((p) => /\d/.test(p))) return null
+  // "4001" for KTS-4001: only the letters in front are missing
+  if (short.every((p, i) => p === long[long.length - short.length + i]) && !long.slice(0, long.length - short.length).some((p) => /\d/.test(p))) return 'same'
+  return short.every((p, i) => p === long[i]) && long.slice(short.length).every((p) => REVISION.test(p)) ? 'revised' : null
 }
 
 /** `others` are the same vendor's approved, partly approved and held invoices. */
@@ -122,6 +195,12 @@ export function checkDuplicates(inv: ReadInvoice, others: OtherInvoice[]): Findi
   }
   if (same.length) {
     return [{ rule: 'D4', result: 'HOLD', headline: `Another ${same[0].vendor_invoice_number} is on hold`, detail: 'This may be a corrected copy of an invoice that is still on hold.', next: 'Compare the two, then reject the one you do not need', amount }]
+  }
+  for (const o of others) {
+    const near = inv.invoiceNumber && o.vendor_invoice_number && nearNumber(inv.invoiceNumber, o.vendor_invoice_number)
+    if (!near || (near === 'same' && o.invoice_total !== inv.total)) continue
+    const label = o.vendor_invoice_number
+    return [{ rule: 'D6', result: 'HOLD', headline: `Looks like ${label} again`, detail: `${inv.invoiceNumber} is almost the same number as ${label} from this vendor, which was for ${money(o.invoice_total ?? 0)}. It may be a ${near === 'revised' ? 'revised ' : ''}copy of it.`, next: 'Compare the two invoices before paying', amount }]
   }
   const twin = others.find((o) => inv.total !== null && o.invoice_total === inv.total && o.invoice_date === inv.invoiceDate)
   if (twin) {
@@ -177,7 +256,9 @@ export function checkLines(matches: Match[], poOf: (line: InvoiceLine) => string
     if (price - poLine.unit_price > (poLine.unit_price * RULES.pricePct) / 100 + 1e-9) {
       found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is above the PO', detail: `${name} is billed at ${billed}. The PO price is ${money(poLine.unit_price)}.${discount || line.line_discount ? ' The discount does not change this, because prices are compared before discounts.' : ''}`, next: 'Ask the vendor to bill at the PO price', amount: over })
     } else if (over > 0) small = round2(small + over)
-    else if (over < 0) found.push({ ...at, rule: 'L5', result: 'NOTE', headline: 'Price is below the PO', detail: `${name} is billed at ${billed}, below the PO price of ${money(poLine.unit_price)}.` })
+    else if (price < poLine.unit_price * (1 - RULES.lowPricePct / 100)) {
+      found.push({ ...at, rule: 'L5', result: 'HOLD', headline: 'Price is far below the PO', detail: `${name} is billed at ${billed}, but the PO price for "${poLine.description}" is ${money(poLine.unit_price)}. It may be a different item, or priced per another unit.`, next: 'Check that this is the item on the PO' })
+    } else if (over < 0) found.push({ ...at, rule: 'L5', result: 'NOTE', headline: 'Price is below the PO', detail: `${name} is billed at ${billed}, below the PO price of ${money(poLine.unit_price)}.` })
   }
   if (small > RULES.priceInvoiceCap) {
     found.push({ rule: 'L5', result: 'HOLD', headline: 'Small price increases add up', detail: `Each line is within ${RULES.pricePct}%, but together they are ${money(small)} over. The limit is ${money(RULES.priceInvoiceCap)}.`, next: 'Ask the vendor to bill at the PO price', amount: small })
@@ -314,6 +395,8 @@ export function checkTotals(inv: ReadInvoice, t: Totals): Finding[] {
   // A row that could not be read breaks both checks. Unless the right tax would fix the total, the tax is not the real problem.
   const taxExplainsIt = inv.total !== null && near(t.goods - t.discount + t.charges + tax, inv.total)
   found.push(...(taxExplainsIt ? wrong : wrong.reverse()))
+  const [below] = inv.underTotal ?? []
+  if (below && inv.total !== null) found.push({ rule: 'T5', result: 'HOLD', headline: 'An amount under the total is not explained', detail: `"${below.label}" shows ${money(below.amount)} under the total of ${money(inv.total)}. Part of this invoice may already be paid, or taken off.`, next: 'Check with the vendor how much is still to be paid', amount: Math.abs(below.amount) })
   if (inv.currency !== 'INR') found.push({ rule: 'T4', result: 'HOLD', headline: 'Currency differs from the PO', detail: `The invoice is in ${inv.currency}, but the PO is in INR.`, next: 'Check with the vendor' })
   return found
 }

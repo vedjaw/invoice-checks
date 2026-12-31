@@ -63,6 +63,28 @@ So a new way of writing "already paid", or an unusual document title, can still 
   - Random invoices: the first 481 found 5 good ones that were held, and 3 that were paid, in full or in part, from a PO that a sentence above the table only mentioned. All are fixed. The next 1,220 had no mistake.
   - Whether a sentence bills a PO or only mentions it still depends on its words. The mistake to expect is a second PO that is named only in an unusual sentence: its lines are then held.
 
+## Fixed on 31 December: wording that was not on a list
+
+A check with 26 new invoices, aimed at weak spots in the code, got 19 of 21 bad ones approved. 13 of the 19 are now held.
+
+- **Buyer** (R6). A sister company such as "Indus Crest Retail Ventures LLP" passed, because our name is a part of its name. Now the whole name has to agree. On a digital page, our tax number alone is no longer enough. One typing mistake in our name ("Indus Crest Retial") passes when our tax number is there. A scan of a sister company's invoice with our tax number on it also passed, and is held now. Still open: on a scan without a tax number, a name two letters away from ours ("Indus West Retail") passes as misread. `src/read/buyer.ts`
+- **Bank account without a label** (V4). "Kindly remit to 990088776655" is read as an account. The nearest word decides what a long number is.
+- **Another way to pay** (V8, new). Held: "Pay by UPI only", "Our bank is under audit", "Do not use the account above", and a UPI ID without any bank account. A UPI ID below the right bank details is only a note.
+- **Paid, draft, cancelled** (R5, R4). Any sentence that says the money has moved holds the invoice, unless it is a term, a habit, or about something else. Before, only listed phrases did.
+- **A date read as the total.** "Amount due by 21 Jan 2027" gave a total of 2,027. This held good invoices.
+
+Remarks were written in rounds, each tried once before anything was fixed (`tests/remarks.ts`):
+
+| Round | Good ones passed first time | Bad ones caught first time | Bad ones caught by the version before |
+|---|---|---|---|
+| 3 | 137 of 142 | 36 of 61 | 3 of 61 |
+| 4 | 101 of 108 | 24 of 49 | 4 of 49 |
+| 5 | 60 of 65 | 28 of 42 | 4 of 42 |
+
+All of them are right now, but that says little about new wording. Expect about 1 in 3 unusual remarks to get through, and about 1 in 15 unusual but harmless ones to hold an invoice. Bank accounts were the exception: 26 of 26 caught.
+
+Still approved from the 26: other goods with the same model number (2), an amount in words that is lower than the total, another trade name above the real one (2), and the same delivery billed again while the PO has a balance.
+
 ## Still open: good invoices are held
 
 After these fixes and commits `a4700f4` and `55cd75b`. Numbers in brackets are invoices of the set that are held. Cause 7 was the item tables, 8 and 9 were amounts and dates, 10 was PO numbers.
@@ -80,7 +102,7 @@ If the invoice names two POs and its goods are on neither, it says "2 of 3 POs a
 
 ## Your call
 
-Approved today, and only wrong if your policy says so: dated in the future, dated before the PO, IGST within the same state, CGST and SGST from another state, no vendor GSTIN, a title that says both "TAX INVOICE" and "CREDIT NOTE", UPI instead of a bank account, the PO's item code beside different goods, and unknown goods that the AI matches on price and unit. Held today: "PO No: 012" without the rest of the number.
+Approved today, and only wrong if your policy says so: dated in the future, dated before the PO, IGST within the same state, CGST and SGST from another state, no vendor GSTIN, a title that says both "TAX INVOICE" and "CREDIT NOTE", the PO's item code beside different goods, and unknown goods that the AI matches on price and unit. Held today: "PO No: 012" without the rest of the number.
 
 ## Not covered
 

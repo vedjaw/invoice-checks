@@ -60,6 +60,8 @@ function joinSplitNumbers(row: Row): Row {
 }
 
 export const textOf = (row: Word[]) => row.map((w) => w.text).join(' ')
+export const squeeze = (text: string) => text.toUpperCase().replace(/[^A-Z0-9]/g, '')
+export const fromPicture = (rows: Row[]) => rows.some((row) => row.some((w) => w.confidence < 100))
 
 /** Words with only a normal space between them belong to the same cell. */
 export function cells(row: Row, gap = 0.9): Row[] {

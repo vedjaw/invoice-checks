@@ -181,10 +181,10 @@ async function vendorAndDuplicates(c: Context): Promise<StepResult> {
   const about = [...(finding ? [finding] : []), ...r.checkVendor(vendor, inv)]
   const duplicates = inv.documentKind ? [] : r.checkDuplicates(inv, others.rows)
   const checks = finding ? [] : [`Vendor is ${vendor.legal_name}, found by ${how}`]
-  if (!about.length) checks.push(inv.bankAccount ? 'Bank details match our record' : 'No bank details found on the invoice')
+  if (!about.some((f) => f.result !== 'NOTE')) checks.push(inv.bankAccount ? 'Bank details match our record' : 'No bank details found on the invoice')
   if (!duplicates.length && !inv.documentKind) checks.push('Not a duplicate')
   const findings = [...duplicates, ...about]
-  return { summary: findings[0]?.headline ?? `${vendor.legal_name}${inv.documentKind ? '' : ', not a duplicate'}`, checks, findings, stop: duplicates.some((f) => f.result === 'REJECT') }
+  return { summary: findings.find((f) => f.result !== 'NOTE')?.headline ?? `${vendor.legal_name}${inv.documentKind ? '' : ', not a duplicate'}`, checks, findings, stop: duplicates.some((f) => f.result === 'REJECT') }
 }
 
 async function posFound(c: Context): Promise<StepResult> {

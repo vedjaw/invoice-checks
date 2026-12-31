@@ -60,8 +60,14 @@ export interface ReadInvoice {
   bankIfscs?: string[]
   /** Bank details that are printed but could not be read. */
   bankUnread?: string[]
-  /** "credit note", "quotation" and so on. Null for an invoice. */
+  /** UPI IDs printed on the page. Our vendor record has none to compare them with. */
+  upiIds?: string[]
+  /** A sentence that asks to pay in another way than to the bank account we know. */
+  otherWayToPay?: string | null
+  /** "credit note", "quotation", "draft" and so on. Null for an invoice. */
   documentKind?: string | null
+  /** The stamp or remark that says so. Null when it is in the title. */
+  documentRemark?: string | null
   /** A stamp or sentence that says it was paid, and any amount shown as paid. */
   paidRemark?: string | null
   paidAmount?: number
@@ -87,7 +93,7 @@ export interface ReadInvoice {
 export type Method = 'PDF_TEXT' | 'OCR'
 
 /** Raise this when the reader learns something new. "Check again" then reads the file afresh instead of reusing the old text. */
-export const READER_VERSION = 5
+export const READER_VERSION = 6
 
 export interface Reading {
   /** Missing on files read before versions were kept. */

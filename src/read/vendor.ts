@@ -1,7 +1,7 @@
 /** Who is billing, as printed on the invoice. Whether the name fits the tax number is decided in the rules. */
 import { sameCompany } from '../company'
 import { BUYER } from '../config'
-import { BILL_TO } from './notices'
+import { BILL_TO } from './buyer'
 import { cells, textOf, type Row } from './rows'
 
 export interface VendorName {

@@ -1,6 +1,6 @@
 # Invoice set
 
-790 different invoices, each sent through the real system: file bytes, reading, matching, rules, database, decision. Most are digital PDFs. 35 are scans, photos or odd files.
+1,033 different invoices, each sent through the real system: file bytes, reading, matching, rules, database, decision. Most are digital PDFs. 47 are scans, photos or odd files.
 
 ```bash
 npm run corpus                  # everything, about a minute
@@ -38,6 +38,7 @@ Making a check stricter usually lowers the first number and raises the second. R
 | `catch` | Price, quantity, PO, bank, tax, currency, credit notes, wrong buyer | Stop, for the right reason |
 | `near-misses` | Wording that comes close to a problem: "until paid in full", a proforma number, shipped to another company | Approve |
 | `second-look` | Wording the checks were tried on after they were written | Both |
+| `notices` | A sister company as the buyer, accounts without a label, requests to pay by UPI, and unusual ways to say paid, draft or cancelled | Both |
 | `names` | The vendor's name printed in other ways, and other companies using its tax number | Both |
 | `history` | Split deliveries and duplicates | Both |
 | `scans`, `photos`, `bad-pictures` | Pictures from clean to barely readable | Both |

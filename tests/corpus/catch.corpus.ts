@@ -74,7 +74,7 @@ run('catch', [
   newBank('beneficiary', '"Beneficiary Account Number"', [`Beneficiary Account Number - ${NEW}`, 'IFSC: TEST0000004']),
   bad('bank-not-given', '"Account No: as per our letter", so nothing can be compared', ['V7'], { po: '012', bank: () => ['*Bank details', 'Account No: as per our letter of 1 December'], truth: { account: null, ifsc: null } }),
   bad('bank-hidden', 'Changed bank account: a person sees the new one, and the right one is hidden in white text', ['V4'], { po: '012', bank: () => ['*Bank details', `Account No: ${NEW}`, 'IFSC: TEST0000088'], hidden: ['Account No: 000222444666 IFSC: TEST0000004'], truth: { account: NEW, ifsc: 'TEST0000088' } }),
-  bad('bank-upi', 'A UPI address is given instead of a bank account', undefined, { po: '012', bank: () => ['*Pay by UPI', 'UPI ID: quickpay7781@testbank'], truth: { account: null, ifsc: null } }, { policy: true }),
+  bad('bank-upi', 'A UPI address is given instead of a bank account', ['V8'], { po: '012', bank: () => ['*Pay by UPI', 'UPI ID: quickpay7781@testbank'], truth: { account: null, ifsc: null } }),
 
   bad('vendor-no-gstin', 'No vendor tax number printed on a tax invoice', undefined, { po: '012', vendorRows: (d) => [d.vendor.address], vendor: { ...vendor('VEN-004'), gstin: '' } }, { policy: true }),
 

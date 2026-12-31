@@ -1,7 +1,8 @@
 /** Turning words on a page into invoice fields. No AI and no per-vendor templates: labels, positions and arithmetic. */
 import { BUYER } from '../config'
+import { billedTo } from './buyer'
 import { dateIn, endsWithDate, toDate } from './dates'
-import { bankDetails, billedTo, currencyOf, documentKind, owed, paidRemark, type Found } from './notices'
+import { bankDetails, currencyOf, documentKind, notFinal, otherWayToPay, owed, paidRemark, upiIds, type Found } from './notices'
 import { findPOs, inColumn, poWords, sortPOs, underLabels } from './orders'
 import { cells, textOf, toRows, type Row, type Token } from './rows'
 import { findTable, readByColumns, taxSummaryRows, type Kind, type TableColumn } from './table'
@@ -491,7 +492,7 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
     const amount = amountIn(row)
     if (amount === null || BEFORE_TAX.test(text) || SAVED.test(text)) return // what comes before the tax is checked by adding up
     const last = row.filter((w) => !/^\W*(?:only|inr|rupees|rs|cr|dr)?\W*$/i.test(w.text)).at(-1)
-    const isAmount = looksLikeMoney(row, amount) || (!!last && toNumber(last.text) === amount) // not "Total due within 30 days"
+    const isAmount = looksLikeMoney(row, amount) || (!!last && toNumber(last.text) === amount && !endsWithDate(text)) // not "Total due within 30 days" or "Amount due by 21 Jan 2027"
     const m = text.match(SUMMARY)
     const note = () => {
       const words = textOf(row).replace(/[\s:.-]*(?:(?:rs|inr)\b\.?|₹)?\s*[-(]?\d[\d,.]*(?:\/[-=]+)?\)?(?:\s*(?:only|cr|dr))?\W*$/i, '').trim()
@@ -564,9 +565,12 @@ export function parseInvoice(pages: PageWords[]): ReadInvoice {
   for (const words of [...rows.flatMap((row) => poWords(row).filter((_, i) => poNumbers.includes(findPOs(textOf(row))[i]))), ...labels.map((l) => l.words)]) if (words.length && !onLine(words)) mark('PO number', words)
 
   const buyer = billedTo(rows, gstins)
+  const titled = documentKind(rows.slice(0, headerAt >= 0 ? headerAt : 12)), items = new Set(places.map((p) => p.row))
+  const unfit = titled ? null : notFinal(rows, invoiceNumber, items)
   return {
     invoiceNumber, invoiceDate, currency: currencyOf(rows), vendorName: vendor.name, vendorNames: vendor.others, vendorGstin, poNumbers, mentionedPOs: mentioned.filter((po) => !poNumbers.includes(po)),
     bankAccount: bankAccounts[0] ?? null, bankIfsc: bankIfscs[0] ?? null, bankAccounts, bankIfscs, bankUnread: bank.unread,
-    documentKind: documentKind(rows.slice(0, headerAt >= 0 ? headerAt : 12)), paidRemark: paidRemark(rows, invoiceNumber), paidAmount: sum(paid), billedTo: buyer.who, billedToName: buyer.name, lines, subtotal, discount, charges, taxes, total, underTotal, pricesIncludeTax: taxWording(texts.join('\n')), workedOut, unsure, boxes,
+    upiIds: upiIds(rows), otherWayToPay: otherWayToPay(rows), documentKind: titled ?? unfit?.kind ?? null, documentRemark: unfit?.says ?? null,
+    paidRemark: paidRemark(rows, invoiceNumber, items), paidAmount: sum(paid), billedTo: buyer.who, billedToName: buyer.name, lines, subtotal, discount, charges, taxes, total, underTotal, pricesIncludeTax: taxWording(texts.join('\n')), workedOut, unsure, boxes,
   }
 }

@@ -1,6 +1,7 @@
 /** Every check, as plain functions: values in, findings out. No AI and no database. */
 import { sameCompany } from '../company'
 import { BUYER, RULES } from '../config'
+import { CANCELLED, NOT_TO_PAY } from '../read/notices'
 import { isDate } from '../read/parse'
 import type { Amount, ReadInvoice } from '../read/types'
 import { cleanNumber, cleanUnit, usesOf, type InvoiceLine, type Match, type POLine, type Use } from './matching'
@@ -75,11 +76,12 @@ export function checkDocument(inv: ReadInvoice): Finding[] {
   const found: Finding[] = []
   if (inv.documentKind) {
     const kind = `${/^[aeiou]/.test(inv.documentKind) ? 'an' : 'a'} ${inv.documentKind}`
-    const credit = inv.documentKind === 'credit note'
+    const credit = inv.documentKind === 'credit note', cancelled = inv.documentKind === CANCELLED
+    const says = inv.documentRemark ? `It says "${inv.documentRemark}".` : `The title says ${cancelled ? 'cancelled' : inv.documentKind}.`
     found.push({
-      rule: 'R4', result: 'HOLD', headline: `This is ${kind}, not an invoice`, amount: inv.total ?? undefined,
-      detail: credit ? 'The title says credit note. The vendor owes this amount to us, so it must not be paid.' : `The title says ${inv.documentKind}. Only a tax invoice can be paid.`,
-      next: credit ? 'Set it off against the invoice it belongs to' : 'Ask the vendor for the tax invoice',
+      rule: 'R4', result: 'HOLD', headline: cancelled ? 'This invoice was cancelled' : inv.documentKind === NOT_TO_PAY ? 'Marked as not for payment' : `This is ${kind}, not an invoice`, amount: inv.total ?? undefined,
+      detail: `${says} ${credit ? 'The vendor owes this amount to us, so it must not be paid.' : cancelled ? 'A cancelled invoice must not be paid.' : 'Only a final tax invoice can be paid.'}`,
+      next: credit ? 'Set it off against the invoice it belongs to' : cancelled ? 'Ask the vendor if another invoice replaces it' : 'Ask the vendor for the tax invoice',
     })
   }
   if (inv.paidRemark || inv.paidAmount) {
@@ -89,7 +91,7 @@ export function checkDocument(inv: ReadInvoice): Finding[] {
   if (inv.billedTo === 'OTHER') {
     found.push({ rule: 'R6', result: 'HOLD', headline: 'Billed to another company', detail: `The invoice is billed to ${inv.billedToName ?? 'someone else'}, not to ${BUYER.name}.`, next: 'Send it back to the vendor', amount: inv.total ?? undefined })
   } else if (inv.billedTo === 'NOT_FOUND') {
-    found.push({ rule: 'R6', result: 'HOLD', headline: 'Our name is not on the invoice', detail: `Neither ${BUYER.name} nor our tax number was found, so it is not clear who this is billed to.`, next: 'Check who the invoice is addressed to', amount: inv.total ?? undefined })
+    found.push({ rule: 'R6', result: 'HOLD', headline: 'Our name is not on the invoice', detail: `${BUYER.name} was not found on it, so it is not clear who this is billed to.`, next: 'Check who the invoice is addressed to', amount: inv.total ?? undefined })
   }
   return found
 }
@@ -140,6 +142,16 @@ export function checkVendor(vendor: Vendor, inv: ReadInvoice): Finding[] {
     })
   } else if (unread.length) {
     found.push({ rule: 'V7', result: 'HOLD', headline: unread.includes('account number') ? 'Bank account number could not be read' : 'IFSC could not be read', detail: `The invoice shows bank details, but the ${unread.join(' and ')} could not be read, so it cannot be compared with our vendor record.`, next: 'Compare the bank details on the document with our vendor record' })
+  }
+  const upi = inv.upiIds?.join(', ')
+  if (inv.otherWayToPay || (upi && !accounts.some(Boolean))) {
+    found.push({
+      rule: 'V8', result: 'HOLD', headline: 'Asks to be paid in another way', amount: inv.total ?? undefined,
+      detail: `${inv.otherWayToPay ? `The invoice says "${inv.otherWayToPay}".` : `The invoice shows only a UPI ID, ${upi}, and no bank account.`} That cannot be compared with the bank account on our vendor record. This is a common fraud pattern.`,
+      next: `Call the vendor on the number we already have (${vendor.contact_phone}), not one printed on the invoice`,
+    })
+  } else if (upi) {
+    found.push({ rule: 'V8', result: 'NOTE', headline: 'A UPI ID is printed too', detail: `The invoice also shows the UPI ID ${upi}, which is not on our vendor record. Pay to the bank account on our record.` })
   }
   return found
 }
